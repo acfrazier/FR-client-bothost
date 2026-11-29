@@ -63,20 +63,18 @@ fn flat_world() -> World {
 
 /// Vertical south-facing wall quad (X/Y at z=0), shaded WALL_SHADE.
 fn south_wall_model() -> client::dash3d::Model {
-    let mut model = client::dash3d::Model {
-        num_points: 4,
-        point_x: Some(vec![-60, 60, 60, -60]),
-        point_y: Some(vec![0, 0, -180, -180]),
-        point_z: Some(vec![0, 0, 0, 0]),
-        num_faces: 2,
-        face_vertex_a: Some(vec![0, 0]),
-        face_vertex_b: Some(vec![1, 2]),
-        face_vertex_c: Some(vec![2, 3]),
-        face_colour_a: Some(vec![WALL_SHADE, WALL_SHADE]),
-        face_colour_b: Some(vec![WALL_SHADE, WALL_SHADE]),
-        face_colour_c: Some(vec![WALL_SHADE, WALL_SHADE]),
-        ..Default::default()
-    };
+    let mut model = client::dash3d::Model::default();
+    model.num_points = 4;
+    model.point_x = Some(vec![-60, 60, 60, -60]);
+    model.point_y = Some(vec![0, 0, -180, -180]);
+    model.point_z = Some(vec![0, 0, 0, 0]);
+    model.num_faces = 2;
+    model.face_vertex_a = Some(vec![0, 0]);
+    model.face_vertex_b = Some(vec![1, 2]);
+    model.face_vertex_c = Some(vec![2, 3]);
+    model.face_colour_a = Some(vec![WALL_SHADE, WALL_SHADE]);
+    model.face_colour_b = Some(vec![WALL_SHADE, WALL_SHADE]);
+    model.face_colour_c = Some(vec![WALL_SHADE, WALL_SHADE]);
     model.calc_bounding_cylinder();
     model
 }
@@ -113,8 +111,10 @@ fn scene_mesh_builds_ground_and_wall_triangles() {
         2,
         Some(SceneModel::Model(south_wall_model())),
         None,
-    );
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    )
+    .expect("unscoped scene wall stays within its render budget");
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
 
     let mut pix = Pix3DDraw::default();
     pix.set_clipping(512, 334);
@@ -132,21 +132,22 @@ fn scene_mesh_builds_ground_and_wall_triangles() {
         0,
         128,
         &mut mesh,
-    );
+    )
+    .unwrap();
     let vertices = mesh.vertices();
 
     let mut found_ground = false;
     let mut found_wall = false;
     for v in vertices.iter() {
-        let shade = (v.abhsl & 0xffff) as i32;
+        let shade = i32::from(v.shade());
         found_ground |= shade == SHADE;
         found_wall |= shade == WALL_SHADE;
         assert!(
-            v.z.is_finite() && v.x.is_finite() && v.y.is_finite(),
-            "every mesh vertex is a finite camera-space position"
+            v.position().into_iter().all(|c| i16::try_from(c).is_ok()),
+            "every mesh vertex preserves its integral camera-space position"
         );
-        assert_eq!(v.uv_tex, 0, "flat faces carry no texture");
-        assert_eq!(v.v, 0, "flat faces carry no v");
+        assert_eq!(v.texture_id_plus_one(), 0, "flat faces carry no texture");
+        assert_eq!(v.texture_uv(), [0, 0], "flat faces carry no UV");
     }
     assert!(
         found_ground,
@@ -162,17 +163,15 @@ fn scene_mesh_builds_ground_and_wall_triangles() {
 /// out-of-range texture ids (60, past the 50-texture range, and -1): the
 /// GPU emitter must clamp the ids (49 and 0) and still emit the faces.
 fn out_of_range_texture_wall_model() -> client::dash3d::Model {
-    let mut model = client::dash3d::Model {
-        num_points: 4,
-        point_x: Some(vec![-60, 60, 60, -60]),
-        point_y: Some(vec![0, 0, -180, -180]),
-        point_z: Some(vec![0, 0, 0, 0]),
-        num_faces: 2,
-        face_vertex_a: Some(vec![0, 0]),
-        face_vertex_b: Some(vec![1, 2]),
-        face_vertex_c: Some(vec![2, 3]),
-        ..Default::default()
-    };
+    let mut model = client::dash3d::Model::default();
+    model.num_points = 4;
+    model.point_x = Some(vec![-60, 60, 60, -60]);
+    model.point_y = Some(vec![0, 0, -180, -180]);
+    model.point_z = Some(vec![0, 0, 0, 0]);
+    model.num_faces = 2;
+    model.face_vertex_a = Some(vec![0, 0]);
+    model.face_vertex_b = Some(vec![1, 2]);
+    model.face_vertex_c = Some(vec![2, 3]);
     // `renderType & 0x3 == 2` = textured; `>> 2` = texture-vertex index 0.
     model.face_render_type = Some(vec![2, 2]);
     model.face_colour = Some(vec![60, -1]);
@@ -203,8 +202,10 @@ fn textured_face_with_out_of_range_tex_id_still_emits() {
         2,
         Some(SceneModel::Model(out_of_range_texture_wall_model())),
         None,
-    );
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    )
+    .expect("unscoped textured wall stays within its render budget");
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
 
     let mut pix = Pix3DDraw::default();
     pix.set_clipping(512, 334);
@@ -221,13 +222,14 @@ fn textured_face_with_out_of_range_tex_id_still_emits() {
         0,
         128,
         &mut mesh,
-    );
+    )
+    .unwrap();
 
     let mut found_clamped_high = false;
     let mut found_clamped_low = false;
     let mut found_unclamped = false;
     for v in mesh.vertices() {
-        let tex_plus = v.uv_tex & 0xffff;
+        let tex_plus = v.texture_id_plus_one();
         // tex_id 60 → clamped 49 → packs 50; tex_id -1 → clamped 0 → packs 1.
         if tex_plus == 50 {
             found_clamped_high = true;
@@ -307,7 +309,8 @@ fn lowmem_textured_quick_ground_shades_with_the_texture_average() {
     }
 
     let mut rw = RenderWorld::new();
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let mut pix = Pix3DDraw::default();
     pix.set_clipping(512, 334);
     pix.low_mem = true;
@@ -324,7 +327,8 @@ fn lowmem_textured_quick_ground_shades_with_the_texture_average() {
         0,
         128,
         &mut mesh,
-    );
+    )
+    .unwrap();
 
     let expected_shade = get_table(39248, SHADE);
     assert_ne!(
@@ -335,7 +339,7 @@ fn lowmem_textured_quick_ground_shades_with_the_texture_average() {
 
     let mut found_average = false;
     for v in mesh.vertices() {
-        let shade = (v.abhsl & 0xffff) as i32;
+        let shade = i32::from(v.shade());
         assert_ne!(
             shade, SHADE,
             "a low-mem textured quick ground must not use the raw ground shade"
@@ -393,7 +397,8 @@ fn highmem_textured_quick_ground_samples_the_atlas() {
     }
 
     let mut rw = RenderWorld::new();
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let mut pix = Pix3DDraw::default();
     pix.set_clipping(512, 334);
     pix.low_mem = false;
@@ -410,11 +415,12 @@ fn highmem_textured_quick_ground_samples_the_atlas() {
         0,
         128,
         &mut mesh,
-    );
+    )
+    .unwrap();
 
     let mut textured = 0usize;
     for v in mesh.vertices() {
-        if v.uv_tex & 0xffff != 0 {
+        if v.texture_id_plus_one() != 0 {
             textured += 1;
         }
     }
@@ -467,7 +473,8 @@ fn lowmem_textured_ground_face_shades_with_the_texture_average() {
     );
 
     let mut rw = RenderWorld::new();
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let mut pix = Pix3DDraw::default();
     pix.set_clipping(512, 334);
     pix.low_mem = true;
@@ -484,17 +491,19 @@ fn lowmem_textured_ground_face_shades_with_the_texture_average() {
         0,
         128,
         &mut mesh,
-    );
+    )
+    .unwrap();
 
     let expected_average = get_table(39248, SHADE);
     let mut found_average = false;
     let mut found_raw = false;
     for v in mesh.vertices() {
         assert_eq!(
-            v.uv_tex, 0,
+            v.texture_id_plus_one(),
+            0,
             "a low-mem textured ground face must stay flat (no atlas sample)"
         );
-        let shade = (v.abhsl & 0xffff) as i32;
+        let shade = i32::from(v.shade());
         if shade == expected_average {
             found_average = true;
         }
@@ -600,20 +609,18 @@ fn hsl_to_rgb_matches_colour_table() {
 /// RuneLite's GPU plugin never replaces clickboxes, and the CPU path only
 /// AABB-pretests then requires the projected face to contain the mouse.
 fn angled_door_model() -> client::dash3d::Model {
-    let mut model = client::dash3d::Model {
-        num_points: 4,
-        point_x: Some(vec![-64, 64, 64, -64]),
-        point_y: Some(vec![0, 0, -180, -180]),
-        point_z: Some(vec![0, 0, 0, 0]),
-        num_faces: 2,
-        face_vertex_a: Some(vec![0, 0]),
-        face_vertex_b: Some(vec![1, 2]),
-        face_vertex_c: Some(vec![2, 3]),
-        face_colour_a: Some(vec![WALL_SHADE, WALL_SHADE]),
-        face_colour_b: Some(vec![WALL_SHADE, WALL_SHADE]),
-        face_colour_c: Some(vec![WALL_SHADE, WALL_SHADE]),
-        ..Default::default()
-    };
+    let mut model = client::dash3d::Model::default();
+    model.num_points = 4;
+    model.point_x = Some(vec![-64, 64, 64, -64]);
+    model.point_y = Some(vec![0, 0, -180, -180]);
+    model.point_z = Some(vec![0, 0, 0, 0]);
+    model.num_faces = 2;
+    model.face_vertex_a = Some(vec![0, 0]);
+    model.face_vertex_b = Some(vec![1, 2]);
+    model.face_vertex_c = Some(vec![2, 3]);
+    model.face_colour_a = Some(vec![WALL_SHADE, WALL_SHADE]);
+    model.face_colour_b = Some(vec![WALL_SHADE, WALL_SHADE]);
+    model.face_colour_c = Some(vec![WALL_SHADE, WALL_SHADE]);
     model.calc_bounding_cylinder();
     model
 }
@@ -659,7 +666,8 @@ fn gpu_loc_pick_is_per_face_not_aabb() {
             0,
             DOOR_REL_Z,
             DOOR_TYPECODE,
-        );
+        )
+        .expect("unscoped door pick render stays within its render budget");
     }
     assert_eq!(
         pix.picked_count, 0,
@@ -676,19 +684,21 @@ fn gpu_loc_pick_is_per_face_not_aabb() {
         pix.mouse_check = true;
         pix.mouse_x = DOOR_BESIDE_MOUSE_X;
         pix.mouse_y = DOOR_BESIDE_MOUSE_Y;
-        aabb_door.world_render(
-            &mut pix,
-            &mut surface,
-            0,
-            0,
-            65536,
-            0,
-            65536,
-            DOOR_REL_X,
-            0,
-            DOOR_REL_Z,
-            DOOR_TYPECODE,
-        );
+        aabb_door
+            .world_render(
+                &mut pix,
+                &mut surface,
+                0,
+                0,
+                65536,
+                0,
+                65536,
+                DOOR_REL_X,
+                0,
+                DOOR_REL_Z,
+                DOOR_TYPECODE,
+            )
+            .expect("unscoped door pick render stays within its render budget");
     }
     assert!(
         pix.picked_count >= 1,
@@ -709,8 +719,10 @@ fn gpu_loc_pick_is_per_face_not_aabb() {
         2,
         Some(SceneModel::Model(angled_door_model())),
         None,
-    );
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    )
+    .expect("unscoped door wall stays within its render budget");
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
 
     pix.picked_count = 0;
     {
@@ -732,7 +744,8 @@ fn gpu_loc_pick_is_per_face_not_aabb() {
             50,
             128,
             DOOR_TYPECODE,
-        );
+        )
+        .expect("unscoped door pick render stays within its render budget");
     }
     assert_eq!(
         pix.picked_count, 0,
@@ -757,11 +770,12 @@ fn gpu_loc_pick_is_per_face_not_aabb() {
         0,
         128,
         &mut mesh,
-    );
+    )
+    .unwrap();
     assert!(
         mesh.vertices()
             .iter()
-            .any(|v| (v.abhsl & 0xffff) as i32 == WALL_SHADE),
+            .any(|v| i32::from(v.shade()) == WALL_SHADE),
         "the door loc must actually be in the GPU mesh or the pick miss is a vis false-pass"
     );
     assert_eq!(
@@ -805,13 +819,16 @@ fn nav_debug_paint_does_not_enable_aabb_loc_pick() {
         2,
         Some(SceneModel::Model(angled_door_model())),
         None,
-    );
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    )
+    .expect("unscoped hull door wall stays within its render budget");
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
 
     // The hull paint's model resolution (the draw's hull path) must not
     // set the AABB pick flag on the loc.
     let (x, y, z, _yaw, model) = rw
         .loc_model_at(&world, &Cache::default(), 0, 0, 1, 2, 1530)
+        .expect("fixture loc lookup stays within its render budget")
         .expect("the door hull must resolve to the live loc model");
     assert!(
         !model.use_aabb_mouse_check,
@@ -849,7 +866,8 @@ fn nav_debug_paint_does_not_enable_aabb_loc_pick() {
             0,
             DOOR_REL_Z,
             DOOR_TYPECODE,
-        );
+        )
+        .expect("unscoped door pick render stays within its render budget");
     }
     assert_eq!(
         pix.picked_count, 0,
@@ -874,11 +892,12 @@ fn nav_debug_paint_does_not_enable_aabb_loc_pick() {
         0,
         128,
         &mut mesh,
-    );
+    )
+    .unwrap();
     assert!(
         mesh.vertices()
             .iter()
-            .any(|v| (v.abhsl & 0xffff) as i32 == WALL_SHADE),
+            .any(|v| i32::from(v.shade()) == WALL_SHADE),
         "the door loc must actually be in the GPU mesh or the pick miss is a vis false-pass"
     );
     assert_eq!(
@@ -902,10 +921,12 @@ fn loc_model_at_resolves_grounded_scenery_loc() {
         &world,
         sprite_index,
         Some(SceneModel::Model(angled_door_model())),
-    );
+    )
+    .expect("unscoped hull scenery sprite stays within its render budget");
 
     let (x, y, z, _yaw, resolved) = rw
         .loc_model_at(&world, &Cache::default(), 0, 0, 1, 2, 1531)
+        .expect("fixture loc lookup stays within its render budget")
         .expect("a grounded scenery loc must resolve for the hull paint");
     assert!(
         !resolved.use_aabb_mouse_check,

@@ -14,21 +14,51 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use client::client::{Client, ClientPlayer};
+use client::client::{Client, ClientConfig, ClientPlayer, ClientRevision};
+use client::dash3d::TerrainOverlayShape;
+use client::graphics::{PixFont, PixMap};
+use client::render::backend::cpu::set_cpu_host_overlay_hook;
 use client::render::backend::gpu::{
     current_scene_submit_result, set_scene_admission_hook, set_scene_workspace_hook,
     test_hooks::{self, SceneTestPoint, ScopedSceneTestHook},
     SceneAdmission, SceneSubmit,
 };
+use client::render::backend::{FrameOutput, SceneProgress};
+use client::render::media::Media;
+use client::render::Renderer;
 
 static HOOKS: LazyLock<()> = LazyLock::new(|| {
     set_scene_admission_hook(admission_dispatcher);
     set_scene_workspace_hook(workspace_dispatcher);
+    set_cpu_host_overlay_hook(host_overlays_dispatcher);
 });
 
 thread_local! {
     static ADMISSION: Cell<SceneAdmission> = const { Cell::new(SceneAdmission::Standalone) };
     static ACTIVE_RUN: RefCell<Option<Rc<RunContext>>> = const { RefCell::new(None) };
+    static HOST_OVERLAYS: Cell<bool> = const { Cell::new(false) };
+}
+
+fn host_overlays_dispatcher() -> bool {
+    HOST_OVERLAYS.get()
+}
+
+struct HostOverlayScope {
+    previous_active: bool,
+}
+
+impl HostOverlayScope {
+    fn enter(active: bool) -> Self {
+        Self {
+            previous_active: HOST_OVERLAYS.replace(active),
+        }
+    }
+}
+
+impl Drop for HostOverlayScope {
+    fn drop(&mut self) {
+        HOST_OVERLAYS.set(self.previous_active);
+    }
 }
 
 #[derive(Default)]
@@ -206,6 +236,32 @@ fn count_outer_hook(point: SceneTestPoint) {
 
 fn ensure_hooks() {
     let _ = &*HOOKS;
+}
+
+fn empty_client() -> Client {
+    let cache_dir = format!(
+        "{}/../../target/scene-progress-absent-cache-{}",
+        env!("CARGO_MANIFEST_DIR"),
+        std::process::id()
+    );
+    assert!(!std::path::Path::new(&cache_dir).exists());
+    Client::new_with_revision(
+        ClientConfig {
+            host: "127.0.0.1".into(),
+            port: 43594,
+            cache_dir,
+            members: true,
+            lowmem: false,
+        },
+        ClientRevision::R289,
+    )
+}
+
+fn submit_run_context() -> Rc<RunContext> {
+    Rc::new(RunContext {
+        observation: Arc::new(Observation::default()),
+        workspace: WorkspaceMode::Submit,
+    })
 }
 
 fn drain_lock_probes(observation: &Observation) {
@@ -638,6 +694,9 @@ fn make_ready_local_player(client: &mut Client) {
     let mut player = ClientPlayer::at(50, 50);
     player.ready = true;
     player.entity.teleport(&client.cache, true, 50, 50);
+    client.orbit_camera_x = player.x;
+    client.orbit_camera_z = player.z;
+    client.orbit_camera_pitch = 512;
     client.local_player = Some(player);
 }
 
@@ -848,13 +907,14 @@ fn submit_result_restores_after_workspace_unwind() {
     }));
     assert!(unwind.is_err());
     assert_eq!(current_scene_submit_result(), SceneSubmit::NotRun);
-    assert!(
+    assert_eq!(
         observation
             .points
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_empty(),
-        "unwind must not enter overlays"
+            .as_slice(),
+        &[SceneTestPoint::VertexCoordinateOverflow],
+        "capture must complete before workspace unwind, without entering overlays"
     );
 }
 
@@ -870,4 +930,696 @@ fn scoped_hook_guards_unwind_without_gpu() {
     // A later scope can still be installed on this thread after the unwind.
     let _hook = test_hooks::install_for_thread(count_outer_hook);
     let _failure = test_hooks::resource_failure_at(SceneTestPoint::BeforeTerminal);
+}
+fn prepare_cpu_scene(client: &mut Client) {
+    prepare_cpu_scene_with_colour(client, 25700);
+}
+
+fn prepare_cpu_scene_with_colour(client: &mut Client, colour: i32) {
+    client::graphics::Pix3D::init_colour_table(0.6);
+    client.ingame = true;
+    client.draw = true;
+    client.scene_state = 2;
+    client.local_player = Some(ClientPlayer::at(50, 50));
+    client.cinema_cam = true;
+    client.cam_x = 50 * 128 + 64;
+    client.cam_z = 50 * 128 + 64;
+    client.cam_y = 0;
+    client.cam_pitch = 512;
+    client.cam_yaw = 0;
+    client.world = client::core::World::new(vec![vec![vec![2000; 105]; 105]; 4], 104, 4, 104);
+    client.world.fill_base_level(0);
+    for x in 49..=51 {
+        for z in 49..=51 {
+            client.world.set_ground(
+                0,
+                x,
+                z,
+                TerrainOverlayShape::PLAIN,
+                0,
+                -1,
+                2000,
+                2000,
+                2000,
+                2000,
+                colour,
+                colour,
+                colour,
+                colour,
+                colour,
+                colour,
+                colour,
+                colour,
+                0,
+                0,
+            );
+        }
+    }
+}
+
+fn output_pixel(output: FrameOutput, x: usize, y: usize) -> i32 {
+    let FrameOutput::Texture(handle) = output else {
+        panic!("the GPU scene fixture must return a texture frame");
+    };
+    let width = handle.width() as usize;
+    handle.read_back()[y * width + x]
+}
+
+#[test]
+fn cpu_scene_progress_tracks_actual_scene_state() {
+    let _gpu_serial = gpu_serial::lock();
+    let mut client = empty_client();
+    prepare_cpu_scene(&mut client);
+    let mut renderer = Renderer::new(false);
+    renderer.area_game = Some(PixMap::new(512, 334));
+
+    let _ = renderer.game_draw(&mut client);
+    assert_eq!(renderer.scene_progress(), SceneProgress::Rebuilt);
+    assert!(renderer.has_valid_scene());
+
+    client.scene_state = 1;
+    let _ = renderer.game_draw(&mut client);
+    assert_eq!(renderer.scene_progress(), SceneProgress::Retained);
+    assert!(renderer.has_valid_scene());
+
+    client.scene_state = 0;
+    let _ = renderer.game_draw(&mut client);
+    assert_eq!(renderer.scene_progress(), SceneProgress::NoScene);
+    assert!(!renderer.has_valid_scene());
+
+    client.scene_state = 2;
+    let _ = renderer.game_draw(&mut client);
+    assert_eq!(renderer.scene_progress(), SceneProgress::Rebuilt);
+    renderer.title_screen_draw(&mut client);
+    assert_eq!(renderer.scene_progress(), SceneProgress::NoScene);
+    assert!(!renderer.has_valid_scene());
+}
+
+fn loading_font() -> (PixFont, usize, usize) {
+    let text = "Loading - please wait.";
+    let mut font = PixFont::new();
+    font.height = 1;
+    for byte in text.bytes() {
+        let code = byte as usize;
+        font.char_advance[code] = 2;
+        if byte != b' ' {
+            font.char_mask[code] = vec![1];
+            font.char_mask_width[code] = 1;
+            font.char_mask_height[code] = 1;
+        }
+    }
+    let x = 4 + (256 - font.string_wid(Some(text)) / 2) as usize;
+    let y = 4 + (150 - font.height) as usize;
+    (font, x, y)
+}
+
+#[test]
+fn host_loading_overlay_requires_a_valid_scene_and_coverage() {
+    let _gpu_serial = gpu_serial::lock();
+    if gpu_serial::skipped() {
+        eprintln!("SKIP_GPU=1; host loading overlay needs a GPU scene");
+        return;
+    }
+    ensure_hooks();
+    let Some((mut client, mut renderer)) = scene_fixture::gpu_scene() else {
+        eprintln!("no adapter; host loading overlay test skips");
+        return;
+    };
+    // First-game preparation reloads the shared media. Install the synthetic
+    // font only after that setup, without creating a valid scene.
+    client.scene_state = 0;
+    let _ = renderer.game_draw(&mut client);
+    let (font, splash_x, splash_y) = loading_font();
+    let mut media = Media::empty();
+    media.p12 = Some(font);
+    renderer.media = Arc::new(media);
+
+    client.scene_state = 1;
+    let pending = {
+        let _host = HostOverlayScope::enter(true);
+        let _run = RunScope::enter(SceneAdmission::Rebuild, submit_run_context());
+        renderer.game_draw(&mut client)
+    };
+    assert_eq!(renderer.scene_progress(), SceneProgress::NoScene);
+    assert!(!renderer.has_valid_scene());
+    assert_eq!(
+        output_pixel(pending, splash_x, splash_y),
+        0x00ff_ffff,
+        "the no-scene host loading splash must remain visible"
+    );
+
+    client.scene_state = 2;
+    let rebuilt = {
+        let _host = HostOverlayScope::enter(true);
+        let _run = RunScope::enter(SceneAdmission::Rebuild, submit_run_context());
+        renderer.game_draw(&mut client)
+    };
+    assert_eq!(renderer.scene_progress(), SceneProgress::Rebuilt);
+    assert!(renderer.has_valid_scene());
+    let scene_pixel = output_pixel(rebuilt, splash_x, splash_y);
+
+    client.scene_state = 1;
+    let retained = {
+        let _host = HostOverlayScope::enter(true);
+        let _run = RunScope::enter(SceneAdmission::Retained, submit_run_context());
+        renderer.game_draw(&mut client)
+    };
+    assert_eq!(renderer.scene_progress(), SceneProgress::Retained);
+    assert!(renderer.has_valid_scene());
+    assert_eq!(
+        output_pixel(retained, splash_x, splash_y),
+        0x00ff_ffff,
+        "the loading splash must be present inside retained-scene coverage"
+    );
+
+    let standalone = {
+        let _host = HostOverlayScope::enter(false);
+        let _run = RunScope::enter(SceneAdmission::Standalone, submit_run_context());
+        renderer.game_draw(&mut client)
+    };
+    assert_eq!(renderer.scene_progress(), SceneProgress::Retained);
+    assert_eq!(
+        output_pixel(standalone, splash_x, splash_y),
+        scene_pixel,
+        "standalone state-1 rendering must preserve the FBO without host overlays"
+    );
+
+    client.scene_state = 0;
+    let _ = {
+        let _host = HostOverlayScope::enter(true);
+        let _run = RunScope::enter(SceneAdmission::Rebuild, submit_run_context());
+        renderer.game_draw(&mut client)
+    };
+    assert_eq!(renderer.scene_progress(), SceneProgress::NoScene);
+    assert!(!renderer.has_valid_scene());
+
+    client.scene_state = 2;
+    let _ = {
+        let _host = HostOverlayScope::enter(true);
+        let _run = RunScope::enter(SceneAdmission::Rebuild, submit_run_context());
+        renderer.game_draw(&mut client)
+    };
+    assert_eq!(renderer.scene_progress(), SceneProgress::Rebuilt);
+    let _ = {
+        let _host = HostOverlayScope::enter(true);
+        renderer.title_screen_draw(&mut client)
+    };
+    assert_eq!(renderer.scene_progress(), SceneProgress::NoScene);
+    assert!(!renderer.has_valid_scene());
+}
+
+#[test]
+fn busy_click_and_trace_wait_for_a_real_scene() {
+    const CHILD_MODE: &str = "R274_BUSY_HOST_TRACE_CHILD";
+
+    if std::env::var_os(CHILD_MODE).is_none() {
+        if gpu_serial::skipped() {
+            eprintln!("SKIP_GPU=1; host trace test needs a GPU scene");
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "busy_click_and_trace_wait_for_a_real_scene",
+                "--nocapture",
+            ])
+            .env(CHILD_MODE, "1")
+            .env("CLIENT_289_GROUND_TRACE", "1")
+            .output()
+            .expect("spawn the isolated trace-enabled scene test");
+        assert!(
+            output.status.success(),
+            "trace-enabled child failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let trace = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            trace.matches("stage=scene ").count(),
+            1,
+            "only the successful rebuild may consume the scene trace: {trace}"
+        );
+        assert_eq!(
+            trace.matches("stage=post_render ").count(),
+            1,
+            "busy retained paints must not emit post-render trace events: {trace}"
+        );
+        assert!(
+            !trace.contains("reason=event_cap"),
+            "busy paints must not exhaust the trace event cap: {trace}"
+        );
+        return;
+    }
+
+    let _gpu_serial = gpu_serial::lock();
+    if gpu_serial::skipped() {
+        return;
+    }
+    ensure_hooks();
+    let Some((mut client, mut renderer)) = scene_fixture::gpu_scene() else {
+        eprintln!("no adapter; host trace child skips");
+        return;
+    };
+
+    client.shell.apply_mouse_move(260, 138);
+    {
+        let _host = HostOverlayScope::enter(true);
+        let _run = RunScope::enter(SceneAdmission::Rebuild, submit_run_context());
+        let _ = renderer.game_draw(&mut client);
+    }
+    assert_eq!(renderer.scene_progress(), SceneProgress::Rebuilt);
+    client.shell.apply_mouse_down(1, 260, 138);
+    client.shell.latch_click();
+    client.game_loop();
+    assert!(client.world.click);
+    assert_eq!((client.world.click_x, client.world.click_y), (256, 134));
+    assert_eq!(client.world.ground_x, -1);
+
+    let scene_cycle = renderer.scene_cycle;
+    {
+        let _host = HostOverlayScope::enter(true);
+        for _ in 0..65 {
+            let _run = RunScope::enter(SceneAdmission::Retained, submit_run_context());
+            let _ = renderer.game_draw(&mut client);
+            assert_eq!(renderer.scene_progress(), SceneProgress::Retained);
+            assert_eq!(renderer.scene_cycle, scene_cycle);
+            assert!(client.world.click);
+            assert_eq!(client.world.ground_x, -1);
+        }
+    }
+
+    {
+        let _host = HostOverlayScope::enter(true);
+        let _run = RunScope::enter(SceneAdmission::Rebuild, submit_run_context());
+        let _ = renderer.game_draw(&mut client);
+    }
+    assert_eq!(renderer.scene_progress(), SceneProgress::Rebuilt);
+}
+
+fn cpu_frame(output: FrameOutput) -> PixMap {
+    let FrameOutput::PixMap(frame) = output else {
+        panic!("the CPU driver must return a complete pixel map");
+    };
+    frame
+}
+
+fn freeze_modal(client: &mut Client, x: i32, y: i32) {
+    use client::config::if_type::{ComponentType, IfType, IfTypeMut};
+    const ROOT: i32 = 700;
+    const RECT: i32 = 701;
+    client.set_iface(
+        ROOT as usize,
+        IfType {
+            id: ROOT,
+            r#type: ComponentType::TYPE_LAYER,
+            width: 512,
+            height: 334,
+            children: Some(vec![RECT]),
+            child_x: Some(vec![x]),
+            child_y: Some(vec![y]),
+            ..Default::default()
+        },
+    );
+    client.set_iface(
+        RECT as usize,
+        IfType {
+            id: RECT,
+            r#type: ComponentType::TYPE_RECT,
+            width: 8,
+            height: 6,
+            fill: true,
+            ..Default::default()
+        },
+    );
+    client.set_iface_mut(
+        RECT as usize,
+        IfTypeMut {
+            colour: 0x0012_3456,
+            ..Default::default()
+        },
+    );
+    client.main_modal_id = ROOT;
+}
+
+#[test]
+fn cpu_freeze_appear_move_remove_restores_clean_scene() {
+    let _serial = gpu_serial::lock();
+    ensure_hooks();
+    let _host = HostOverlayScope::enter(true);
+    let mut client = empty_client();
+    prepare_cpu_scene(&mut client);
+    client.advance_hosted_animations(false);
+    let mut renderer = Renderer::new(false);
+    let _ = cpu_frame(renderer.mainredraw(&mut client));
+    assert!(renderer.has_valid_scene());
+    assert_eq!(renderer.retained_storage_bytes(), 512 * 334 * 4);
+    assert_eq!(renderer.retained_storage_allocations(), 1);
+
+    let (font, splash_x, splash_y) = loading_font();
+    let mut media = Media::empty();
+    media.p12 = Some(font);
+    renderer.media = Arc::new(media);
+    client.scene_state = 1;
+    let baseline = cpu_frame(renderer.mainredraw(&mut client));
+    assert_eq!(
+        baseline.pixels[splash_y * baseline.width as usize + splash_x],
+        0x00ff_ffff
+    );
+    assert_eq!(renderer.scene_progress(), SceneProgress::Retained);
+    let clean_loading = renderer.area_game.as_ref().unwrap().pixels.clone();
+    let scene_cycle = renderer.scene_cycle;
+    let camera = [121, 222, 323, 224, 525];
+    [
+        client.cam_x,
+        client.cam_y,
+        client.cam_z,
+        client.cam_pitch,
+        client.cam_yaw,
+    ] = camera;
+
+    freeze_modal(&mut client, 10, 20);
+    let visible = cpu_frame(renderer.mainredraw(&mut client));
+    assert_eq!(
+        visible.pixels[24 * visible.width as usize + 14] & 0xffffff,
+        0x0012_3456
+    );
+    freeze_modal(&mut client, 30, 20);
+    let moved = cpu_frame(renderer.mainredraw(&mut client));
+    assert_eq!(
+        moved.pixels[24 * moved.width as usize + 14],
+        baseline.pixels[24 * baseline.width as usize + 14]
+    );
+    assert_eq!(
+        moved.pixels[24 * moved.width as usize + 34] & 0xffffff,
+        0x0012_3456
+    );
+    client.main_modal_id = -1;
+    let removed = cpu_frame(renderer.mainredraw(&mut client));
+    assert_eq!(renderer.area_game.as_ref().unwrap().pixels, clean_loading);
+    assert_eq!(
+        removed.pixels[24 * removed.width as usize + 34],
+        baseline.pixels[24 * baseline.width as usize + 34]
+    );
+    assert_eq!(
+        [
+            client.cam_x,
+            client.cam_y,
+            client.cam_z,
+            client.cam_pitch,
+            client.cam_yaw
+        ],
+        camera,
+        "overlay projection must restore the current simulation camera"
+    );
+    assert_eq!(
+        renderer.scene_cycle, scene_cycle,
+        "loading must not prepare a new 3D scene"
+    );
+    assert_eq!(renderer.retained_storage_allocations(), 1);
+    assert_eq!(renderer.retained_storage_bytes(), 684_032);
+}
+
+#[test]
+fn cpu_title_invalidates_scene_without_reallocating_storage() {
+    let _serial = gpu_serial::lock();
+    ensure_hooks();
+    let _host = HostOverlayScope::enter(true);
+    let mut client = empty_client();
+    prepare_cpu_scene(&mut client);
+    client.scene_state = 0;
+    let mut renderer = Renderer::new(false);
+    let _ = cpu_frame(renderer.game_draw(&mut client));
+    renderer
+        .area_game
+        .as_mut()
+        .unwrap()
+        .pixels
+        .fill(0x0033_ff10);
+    let (font, splash_x, splash_y) = loading_font();
+    let mut media = Media::empty();
+    media.p12 = Some(font);
+    renderer.media = Arc::new(media);
+    client.scene_state = 1;
+    let pending = cpu_frame(renderer.mainredraw(&mut client));
+    assert_eq!(
+        pending.pixels[splash_y * pending.width as usize + splash_x],
+        0x00ff_ffff
+    );
+    assert_eq!(renderer.area_game.as_ref().unwrap().pixels[0], 0);
+    assert!(!renderer.has_valid_scene());
+    assert_eq!(renderer.retained_storage_allocations(), 0);
+    assert_eq!(renderer.retained_storage_bytes(), 0);
+
+    client.scene_state = 2;
+    let _ = cpu_frame(renderer.mainredraw(&mut client));
+    assert!(renderer.has_valid_scene());
+    assert_eq!(renderer.retained_storage_allocations(), 1);
+    let old_area = renderer.area_game.as_ref().unwrap().pixels.clone();
+    client.scene_state = 0;
+    let _ = cpu_frame(renderer.game_draw(&mut client));
+    assert!(!renderer.has_valid_scene());
+    assert_eq!(renderer.area_game.as_ref().unwrap().pixels, old_area);
+    assert_eq!(renderer.retained_storage_allocations(), 1);
+    let _ = renderer.title_screen_draw(&mut client);
+    assert!(!renderer.has_valid_scene());
+    assert_eq!(renderer.retained_storage_bytes(), 684_032);
+    assert_eq!(renderer.retained_storage_allocations(), 1);
+
+    client.scene_state = 0;
+    let _ = cpu_frame(renderer.game_draw(&mut client));
+    let (font, splash_x, splash_y) = loading_font();
+    let mut media = Media::empty();
+    media.p12 = Some(font);
+    renderer.media = Arc::new(media);
+    renderer
+        .area_game
+        .as_mut()
+        .unwrap()
+        .pixels
+        .fill(0x0033_ff10);
+    client.scene_state = 1;
+    let pending = cpu_frame(renderer.mainredraw(&mut client));
+    assert!(!renderer.has_valid_scene());
+    assert_eq!(renderer.area_game.as_ref().unwrap().pixels[0], 0);
+    assert_eq!(
+        pending.pixels[splash_y * pending.width as usize + splash_x],
+        0x00ff_ffff
+    );
+    assert_eq!(renderer.retained_storage_allocations(), 1);
+    client.scene_state = 2;
+    let _ = cpu_frame(renderer.mainredraw(&mut client));
+    assert!(renderer.has_valid_scene());
+    assert_eq!(renderer.retained_storage_allocations(), 1);
+}
+
+#[test]
+fn standalone_cpu_keeps_legacy_freeze_without_clean_copy() {
+    let _serial = gpu_serial::lock();
+    ensure_hooks();
+    let _standalone = HostOverlayScope::enter(false);
+    let mut client = empty_client();
+    prepare_cpu_scene(&mut client);
+    let mut renderer = Renderer::new_prefer(false, false);
+    let live = cpu_frame(renderer.mainredraw(&mut client));
+    assert!(renderer.has_valid_scene());
+    assert_eq!(renderer.retained_storage_allocations(), 0);
+    assert_eq!(renderer.retained_storage_bytes(), 0);
+    renderer
+        .area_game
+        .as_mut()
+        .unwrap()
+        .pixels
+        .fill(0x0044_6611);
+    client.scene_state = 1;
+    let frozen = cpu_frame(renderer.game_draw(&mut client));
+    assert_eq!(
+        frozen.pixels, live.pixels,
+        "standalone loading must keep the legacy last-frame blit policy"
+    );
+    assert!(renderer
+        .area_game
+        .as_ref()
+        .unwrap()
+        .pixels
+        .iter()
+        .all(|&pixel| pixel == 0x0044_6611));
+    assert_eq!(renderer.retained_storage_allocations(), 0);
+    assert_eq!(renderer.retained_storage_bytes(), 0);
+}
+
+#[test]
+fn cpu_distinct_heads_retain_independent_clean_scenes() {
+    let _serial = gpu_serial::lock();
+    ensure_hooks();
+    let _host = HostOverlayScope::enter(true);
+    let mut first_client = empty_client();
+    let mut second_client = empty_client();
+    prepare_cpu_scene(&mut first_client);
+    prepare_cpu_scene_with_colour(&mut second_client, 40300);
+    let mut first = Renderer::new_prefer(false, false);
+    let mut second = Renderer::new_prefer(false, false);
+    for _ in 0..3 {
+        let _ = cpu_frame(first.mainredraw(&mut first_client));
+        let _ = cpu_frame(second.mainredraw(&mut second_client));
+        assert_eq!(first.retained_storage_allocations(), 1);
+        assert_eq!(second.retained_storage_allocations(), 1);
+    }
+    let first_clean = first.area_game.as_ref().unwrap().pixels.clone();
+    let second_clean = second.area_game.as_ref().unwrap().pixels.clone();
+    assert!(first_clean.iter().any(|&pixel| pixel != 0));
+    assert!(second_clean.iter().any(|&pixel| pixel != 0));
+    assert!(
+        first_clean != second_clean,
+        "different live terrain must produce distinct retained heads"
+    );
+    first.media = Arc::new(Media::empty());
+    second.media = Arc::new(Media::empty());
+    first_client.scene_state = 1;
+    second_client.scene_state = 1;
+    let first_cycle = first.scene_cycle;
+    let second_cycle = second.scene_cycle;
+    for _ in 0..3 {
+        first.area_game.as_mut().unwrap().pixels.fill(0x0055_7711);
+        second.area_game.as_mut().unwrap().pixels.fill(0x0011_5577);
+        let _ = cpu_frame(first.mainredraw(&mut first_client));
+        let _ = cpu_frame(second.mainredraw(&mut second_client));
+        assert_eq!(first.area_game.as_ref().unwrap().pixels, first_clean);
+        assert_eq!(second.area_game.as_ref().unwrap().pixels, second_clean);
+        assert_eq!(first.retained_storage_allocations(), 1);
+        assert_eq!(second.retained_storage_allocations(), 1);
+        assert_eq!(first.scene_cycle, first_cycle);
+        assert_eq!(second.scene_cycle, second_cycle);
+    }
+}
+
+#[test]
+fn cpu_resource_failure_publishes_clean_scene_with_current_overlays_and_fault() {
+    use client::render::backend::RenderFault;
+    use client::render::budget::{RenderBudget, RenderBudgetLimits, RenderResource};
+
+    let _serial = gpu_serial::lock();
+    ensure_hooks();
+    let _host = HostOverlayScope::enter(true);
+    let mut client = empty_client();
+    prepare_cpu_scene(&mut client);
+    let mut renderer = Renderer::new_prefer(false, false);
+    let baseline = cpu_frame(renderer.mainredraw(&mut client));
+    assert!(renderer.has_valid_scene());
+    assert_eq!(renderer.render_fault(), None);
+    let retained_bytes = renderer.retained_storage_bytes();
+    let retained_allocations = renderer.retained_storage_allocations();
+
+    // Existing scene buffers must be admitted before any new head-misc work.
+    // A zero fixture ceiling rejects the next real CPU scene preparation.
+    let unlimited = usize::MAX;
+    let budget = RenderBudget::new(RenderBudgetLimits::new(
+        unlimited, unlimited, unlimited, unlimited, unlimited, unlimited, 0, unlimited, unlimited,
+        unlimited, unlimited, unlimited, unlimited,
+    ));
+    let _budget_scope = budget.scope();
+    for x in [10, 30] {
+        freeze_modal(&mut client, x, 20);
+        renderer.area_backbase1 = Some(PixMap::new(479, 50));
+        renderer.area_backbase1.as_mut().unwrap().pixels[0] = 0x0055_aa33;
+        client.redraw_chat_mode = true;
+        let recovered = cpu_frame(renderer.mainredraw(&mut client));
+        assert_eq!(renderer.scene_progress(), SceneProgress::Retained);
+        assert!(renderer.has_valid_scene());
+        assert!(matches!(
+            renderer.render_fault(),
+            Some(RenderFault::Budget(limit)) if limit.resource() == RenderResource::HeadMisc
+        ));
+        assert_eq!(
+            recovered.pixels[24 * recovered.width as usize + (x + 4) as usize] & 0xffffff,
+            0x0012_3456,
+            "a resource fault must not hide the current viewport overlay",
+        );
+        assert!(!client.redraw_chat_mode, "recovery must still run chrome");
+        assert_eq!(
+            recovered.pixels[453 * recovered.width as usize],
+            0x0055_aa33,
+            "chrome changes must reach the usable recovered output",
+        );
+        if x == 30 {
+            assert_eq!(
+                recovered.pixels[24 * recovered.width as usize + 14],
+                baseline.pixels[24 * baseline.width as usize + 14],
+                "recovery must erase the previous overlay with the clean scene",
+            );
+        }
+        assert_eq!(renderer.retained_storage_bytes(), retained_bytes);
+        assert_eq!(
+            renderer.retained_storage_allocations(),
+            retained_allocations
+        );
+    }
+}
+
+#[test]
+fn cpu_nav_input_refusal_keeps_current_overlays_on_the_retained_scene() {
+    use client::render::backend::RenderFault;
+    use client::render::budget::{RenderLimit, RenderResource};
+
+    let _serial = gpu_serial::lock();
+    ensure_hooks();
+    let _host = HostOverlayScope::enter(true);
+    let mut client = empty_client();
+    prepare_cpu_scene(&mut client);
+    let mut renderer = Renderer::new_prefer(false, false);
+    let _ = cpu_frame(renderer.mainredraw(&mut client));
+    let scene_cycle = renderer.scene_cycle;
+    let fault = RenderLimit::new(RenderResource::NavInput, 2, 1);
+    assert_eq!(client.set_budgeted_nav_debug_paint(Err(fault)), Err(fault));
+    freeze_modal(&mut client, 10, 20);
+    let recovered = cpu_frame(renderer.mainredraw(&mut client));
+    assert_eq!(renderer.render_fault(), Some(RenderFault::Budget(fault)));
+    assert_eq!(renderer.scene_progress(), SceneProgress::Retained);
+    assert_eq!(renderer.scene_cycle, scene_cycle);
+    assert_eq!(
+        recovered.pixels[24 * recovered.width as usize + 14] & 0xffffff,
+        0x0012_3456,
+    );
+    assert_eq!(renderer.retained_storage_allocations(), 1);
+}
+
+#[test]
+fn cpu_nav_input_refusal_without_a_scene_publishes_pending_scene_and_overlays() {
+    use client::render::backend::RenderFault;
+    use client::render::budget::{RenderLimit, RenderResource};
+
+    let _serial = gpu_serial::lock();
+    ensure_hooks();
+    let _host = HostOverlayScope::enter(true);
+    let mut client = empty_client();
+    prepare_cpu_scene(&mut client);
+    client.scene_state = 0;
+    let mut renderer = Renderer::new_prefer(false, false);
+    let _ = cpu_frame(renderer.mainredraw(&mut client));
+    let (font, splash_x, splash_y) = loading_font();
+    let mut media = Media::empty();
+    media.p12 = Some(font);
+    renderer.media = Arc::new(media);
+    renderer
+        .area_game
+        .as_mut()
+        .unwrap()
+        .pixels
+        .fill(0x0055_aa33);
+    client.scene_state = 2;
+    let fault = RenderLimit::new(RenderResource::NavInput, 2, 1);
+    assert_eq!(client.set_budgeted_nav_debug_paint(Err(fault)), Err(fault));
+    freeze_modal(&mut client, 10, 20);
+    let pending = cpu_frame(renderer.mainredraw(&mut client));
+    assert_eq!(renderer.render_fault(), Some(RenderFault::Budget(fault)));
+    assert_eq!(renderer.scene_progress(), SceneProgress::NoScene);
+    assert!(!renderer.has_valid_scene());
+    assert_eq!(renderer.area_game.as_ref().unwrap().pixels[0], 0);
+    assert_eq!(
+        pending.pixels[splash_y * pending.width as usize + splash_x],
+        0x00ff_ffff
+    );
+    assert_eq!(
+        pending.pixels[24 * pending.width as usize + 14] & 0xffffff,
+        0x0012_3456
+    );
+    assert_eq!(renderer.retained_storage_allocations(), 0);
 }

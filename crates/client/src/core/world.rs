@@ -56,7 +56,7 @@ pub struct World {
     /// of one sprite object across every tile it spans. The render pass
     /// (`fill`) reads the same arena for the scene sprites.
     pub(crate) sprites: Vec<Option<Sprite>>,
-    free_dynamic_sprites: Vec<usize>,
+    pub(crate) free_dynamic_sprites: Vec<usize>,
     last_sprite: Option<usize>,
     pub(crate) dynamic_count: i32,
     /// Temporary render entity indices. Materialized on first draw use,
@@ -309,8 +309,12 @@ impl World {
             overlay, underlay,
         );
         tile.overlay_stamp = Some(Box::new(stamp));
-        if self.overlay_mesh {
+        if self.overlay_mesh && !crate::render::budget::RenderBudget::is_scoped() {
             stamp.apply_to(tile);
+        } else if self.overlay_mesh {
+            // A host build records only inputs. Its render owner admits the
+            // complete mesh payload before the first materializing paint.
+            self.overlay_pending = true;
         }
     }
 
@@ -1025,6 +1029,41 @@ impl World {
         pending
     }
 
+    pub(crate) fn overlay_heap_allocations(&self, include_pending: bool) -> usize {
+        let mut allocations = 0usize;
+        for level in &self.squares {
+            for row in level {
+                for square in row {
+                    let mut cursor = square.as_deref();
+                    while let Some(tile) = cursor {
+                        if tile.ground.is_some()
+                            || (include_pending
+                                && tile.quick_ground.is_none()
+                                && tile.overlay_stamp.as_ref().is_some_and(|stamp| {
+                                    stamp.shape != crate::dash3d::TerrainOverlayShape::PLAIN
+                                        && stamp.shape
+                                            != crate::dash3d::TerrainOverlayShape::DIAGONAL
+                                }))
+                        {
+                            allocations = allocations.saturating_add(1);
+                        }
+                        cursor = tile.linked_square.as_deref();
+                    }
+                }
+            }
+        }
+        allocations
+    }
+
+    /// Actual render-only allocations kept on the simulation world's tiles.
+    /// The inline quick-ground and square storage already belong to the sim.
+    pub fn render_storage_bytes(&self) -> usize {
+        self.overlay_heap_allocations(false) * std::mem::size_of::<crate::dash3d::Ground>()
+            + self.dynamic_sprite_storage_bytes()
+            + self.free_dynamic_sprites.capacity() * std::mem::size_of::<usize>()
+            + self.sprites.capacity() * std::mem::size_of::<Option<Sprite>>()
+    }
+
     /// Materialize the render-only overlay meshes from the tile stamps
     /// (`Square.overlay_stamp`) an unheaded `set_ground` recorded, so an
     /// attached renderer paints the same overlay a headed build wrote.
@@ -1079,6 +1118,16 @@ impl World {
         }
         self.dynamic_count = 0;
         self.dynamic_sprites = Vec::new();
+        if crate::render::budget::RenderBudget::is_scoped() {
+            self.free_dynamic_sprites = Vec::new();
+            let retained = self
+                .sprites
+                .iter()
+                .rposition(Option::is_some)
+                .map_or(0, |last| last + 1);
+            self.sprites.truncate(retained);
+            self.sprites.shrink_to_fit();
+        }
         self.overlay_pending = true;
         self.share_light_pending = true;
     }
@@ -1281,7 +1330,9 @@ mod sprite_reuse_tests {
             let index = world
                 .set_sprite(192, 192, 0, 0, 1, 1, 1, 1, 2, 0, 0, true, 0, 0, 0, 0)
                 .unwrap();
-            render.set_sprite_model(&world, index, None);
+            render
+                .set_sprite_model(&world, index, None)
+                .expect("unscoped sprite clear stays within its render budget");
             assert_eq!(world.last_sprite_index(), Some(index));
             render.remove_sprites(&mut world);
             assert!(world.sprites[static_index].is_some());
@@ -1425,5 +1476,87 @@ mod static_loc_observation_tests {
         assert!(world.get_scene(0, 1, 1).is_none());
         world.reset_map();
         assert_eq!(world.static_loc_generation(), 3);
+    }
+}
+
+#[cfg(test)]
+mod overlay_scope_tests {
+    use super::*;
+    use crate::dash3d::TerrainOverlayShape;
+    use crate::render::budget::{RenderBudget, RenderBudgetLimits};
+
+    fn ground_world() -> World {
+        World::new(vec![vec![vec![0; 5]; 5]], 4, 1, 4)
+    }
+
+    fn stamp_plain(world: &mut World) {
+        world.set_ground(
+            0,
+            1,
+            1,
+            TerrainOverlayShape::PLAIN,
+            0,
+            -1,
+            0,
+            0,
+            0,
+            0,
+            100,
+            100,
+            100,
+            100,
+            100,
+            100,
+            100,
+            100,
+            0,
+            0,
+        );
+    }
+
+    #[test]
+    fn set_ground_under_scope_records_inputs_without_materializing_mesh() {
+        let budget = RenderBudget::new(RenderBudgetLimits::new(
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ));
+        let _scope = budget.scope();
+        let mut world = ground_world();
+        stamp_plain(&mut world);
+        let (stamped, quick, ground) = match world.square(0, 1, 1) {
+            Some(tile) => (
+                tile.overlay_stamp.is_some(),
+                tile.quick_ground.is_some(),
+                tile.ground.is_some(),
+            ),
+            None => panic!("scoped set_ground must create the stamped tile"),
+        };
+        assert!(stamped, "scoped set_ground records the overlay inputs");
+        assert!(
+            !quick && !ground,
+            "scoped set_ground must not materialize the render mesh"
+        );
+        assert!(
+            world.overlay_pending,
+            "scoped set_ground flags the pending host attach"
+        );
+    }
+
+    #[test]
+    fn set_ground_unscoped_still_materializes_mesh() {
+        let mut world = ground_world();
+        stamp_plain(&mut world);
+        let (stamped, quick) = match world.square(0, 1, 1) {
+            Some(tile) => (tile.overlay_stamp.is_some(), tile.quick_ground.is_some()),
+            None => panic!("unscoped set_ground must create the stamped tile"),
+        };
+        assert!(stamped, "legacy set_ground records the overlay inputs");
+        assert!(
+            quick,
+            "unscoped legacy set_ground materializes the render mesh"
+        );
+        assert!(
+            !world.overlay_pending,
+            "legacy set_ground leaves nothing pending"
+        );
     }
 }

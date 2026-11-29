@@ -323,12 +323,12 @@ fn shade_z_range(mesh: &SceneMesh, shade: i32) -> (f32, f32, usize) {
     let mut max_z = f32::MIN;
     let mut n = 0usize;
     for v in mesh.vertices() {
-        if (v.abhsl & 0xffff) as i32 != shade {
+        if i32::from(v.shade()) != shade {
             continue;
         }
         n += 1;
-        min_z = min_z.min(v.z);
-        max_z = max_z.max(v.z);
+        min_z = min_z.min(v.position()[2] as f32);
+        max_z = max_z.max(v.position()[2] as f32);
     }
     (min_z, max_z, n)
 }
@@ -390,15 +390,18 @@ fn make_scene(booth_tile_x: i32, include_wall: bool, include_booth: bool) -> Sce
             z_tile,
             Some(SceneModel::Model(wall)),
             None,
-        );
+        )
+        .expect("unscoped scene wall stays within its render budget");
     }
     if include_booth {
         let sprite_index = world.last_sprite_index().expect("booth sprite");
         let mut booth = prep_model(BOOTH_MODEL, LocAngle::EAST);
         paint_flat(&mut booth, BOOTH_RED);
-        rw.set_sprite_model(&world, sprite_index, Some(SceneModel::Model(booth)));
+        rw.set_sprite_model(&world, sprite_index, Some(SceneModel::Model(booth)))
+            .expect("unscoped scene booth stays within its render budget");
     }
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     Scene { world, rw }
 }
 
@@ -416,19 +419,22 @@ fn gpu_render(
     let mut pix = Pix3DDraw::default();
     pix.set_clipping(512, 334);
     let mut mesh = SceneMesh::default();
-    scene.rw.capture_scene(
-        &mut scene.world,
-        &mut pix,
-        &Cache::default(),
-        0,
-        eye_x,
-        eye_y,
-        eye_z,
-        3,
-        yaw,
-        pitch,
-        &mut mesh,
-    );
+    scene
+        .rw
+        .capture_scene(
+            &mut scene.world,
+            &mut pix,
+            &Cache::default(),
+            0,
+            eye_x,
+            eye_y,
+            eye_z,
+            3,
+            yaw,
+            pitch,
+            &mut mesh,
+        )
+        .unwrap();
     let (wmin, wmax, wn) = shade_z_range(&mesh, WALL_GREEN);
     let (bmin, bmax, bn) = shade_z_range(&mesh, BOOTH_RED);
     eprintln!("{label} mesh wall verts={wn} z=[{wmin},{wmax}] booth verts={bn} z=[{bmin},{bmax}]");
@@ -584,19 +590,22 @@ fn render_pixels(
     let mut pix = Pix3DDraw::default();
     pix.set_clipping(512, 334);
     let mut mesh = SceneMesh::default();
-    scene.rw.capture_scene(
-        &mut scene.world,
-        &mut pix,
-        &Cache::default(),
-        0,
-        eye_x,
-        eye_y,
-        eye_z,
-        3,
-        yaw,
-        pitch,
-        &mut mesh,
-    );
+    scene
+        .rw
+        .capture_scene(
+            &mut scene.world,
+            &mut pix,
+            &Cache::default(),
+            0,
+            eye_x,
+            eye_y,
+            eye_z,
+            3,
+            yaw,
+            pitch,
+            &mut mesh,
+        )
+        .unwrap();
     backend.render_scene_for_test(&mesh, &pix)
 }
 
@@ -767,19 +776,22 @@ fn cpu_render(
     {
         let mut surface = Pix2D::with_pixels(&mut map.pixels, map.width, map.height);
         pix.set_render_clipping(&surface);
-        scene.rw.render_all(
-            &mut scene.world,
-            pix,
-            &mut surface,
-            cache,
-            0,
-            eye_x,
-            eye_y,
-            eye_z,
-            3,
-            yaw,
-            pitch,
-        );
+        scene
+            .rw
+            .render_all(
+                &mut scene.world,
+                pix,
+                &mut surface,
+                cache,
+                0,
+                eye_x,
+                eye_y,
+                eye_z,
+                3,
+                yaw,
+                pitch,
+            )
+            .unwrap();
     }
     save_ppm(&map.pixels, &format!("/tmp/gpu_depth_cpu_{label}.ppm"));
     map.pixels
@@ -799,19 +811,22 @@ fn gpu_render_cache(
     label: &str,
 ) -> Vec<i32> {
     let mut mesh = SceneMesh::default();
-    scene.rw.capture_scene(
-        &mut scene.world,
-        pix,
-        cache,
-        0,
-        eye_x,
-        eye_y,
-        eye_z,
-        3,
-        yaw,
-        pitch,
-        &mut mesh,
-    );
+    scene
+        .rw
+        .capture_scene(
+            &mut scene.world,
+            pix,
+            cache,
+            0,
+            eye_x,
+            eye_y,
+            eye_z,
+            3,
+            yaw,
+            pitch,
+            &mut mesh,
+        )
+        .unwrap();
     let pixels = backend.render_scene_for_test(&mesh, pix);
     save_ppm(&pixels, &format!("/tmp/gpu_depth_gpu_{label}.ppm"));
     pixels
@@ -896,7 +911,8 @@ fn sharelight_wall_run_gpu_matches_cpu_away_from_edges() {
             let mut world = flat_world(8);
             place_wall_run(&mut world, z_lo..=z_hi, booth);
             let mut rw = RenderWorld::new();
-            rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+            rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+                .expect("visibility table fits the render budget");
             Scene { world, rw }
         };
         let mut pix = textured_pix(&pack);
@@ -984,7 +1000,8 @@ fn sharelight_wall_run_cpu_vs_gpu_diagnostic() {
         let mut world = flat_world(8);
         place_wall_run(&mut world, z_lo..=z_hi, booth);
         let mut rw = RenderWorld::new();
-        rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+        rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+            .unwrap();
         let mut pix = textured_pix(&pack);
         let mut scene = Scene { world, rw };
         let gpu = gpu_render_cache(
@@ -1001,8 +1018,10 @@ fn sharelight_wall_run_cpu_vs_gpu_diagnostic() {
         );
         // The capture ran the share-light pass; dump the lit walls.
         for z in z_lo..=z_hi {
-            if let Some(SceneModel::Model(model)) =
-                scene.rw.wall_model1(&scene.world, &cache, 0, 0, 2, z)
+            if let Some(SceneModel::Model(model)) = scene
+                .rw
+                .wall_model1(&scene.world, &cache, 0, 0, 2, z)
+                .expect("fixture wall lookup stays within its render budget")
             {
                 dump_hidden(&format!("{tag} wall z={z}"), model);
             } else {
@@ -1014,7 +1033,8 @@ fn sharelight_wall_run_cpu_vs_gpu_diagnostic() {
         let mut world = flat_world(8);
         place_wall_run(&mut world, z_lo..=z_hi, booth);
         let mut rw = RenderWorld::new();
-        rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+        rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+            .unwrap();
         let mut scene = Scene { world, rw };
         let cpu = cpu_render(&mut scene, &cache, &mut pix, 192, 1950, 320, 1536, 128, tag);
 
@@ -1062,7 +1082,8 @@ fn sharelight_wall_run_cpu_vs_gpu_diagnostic() {
         let mut world = flat_world(8);
         place_wall_run(&mut world, 2..=6, true);
         let mut rw = RenderWorld::new();
-        rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+        rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+            .unwrap();
         let mut pix = textured_pix(&pack);
         let mut scene = Scene { world, rw };
         let gpu = gpu_render_cache(
@@ -1080,7 +1101,8 @@ fn sharelight_wall_run_cpu_vs_gpu_diagnostic() {
         let mut world = flat_world(8);
         place_wall_run(&mut world, 2..=6, true);
         let mut rw = RenderWorld::new();
-        rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+        rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+            .unwrap();
         let mut scene = Scene { world, rw };
         let cpu = cpu_render(
             &mut scene, &cache, &mut pix, eye_x, eye_y, eye_z, yaw, pitch, tag,
@@ -1171,7 +1193,8 @@ fn sharelight_wall_run_cpu_vs_gpu_diagnostic() {
         wz1.max(bz0) - wz0.min(bz1)
     );
     let mut rw = RenderWorld::new();
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let mut pix = textured_pix(&pack);
     let mut scene = Scene { world, rw };
     // South of the tile, looking north (yaw 0).
@@ -1219,7 +1242,8 @@ fn sharelight_wall_run_cpu_vs_gpu_diagnostic() {
     ));
     world.share_light_pending = true;
     let mut rw = RenderWorld::new();
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let mut scene = Scene { world, rw };
     let cpu = cpu_render(
         &mut scene,
@@ -1265,7 +1289,8 @@ fn sharelight_wall_run_cpu_vs_gpu_diagnostic() {
     );
     world.share_light_pending = true;
     let mut rw = RenderWorld::new();
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let mut pix = textured_pix(&pack);
     let mut scene = Scene { world, rw };
     let gpu_w = gpu_render_cache(
@@ -1297,7 +1322,8 @@ fn sharelight_wall_run_cpu_vs_gpu_diagnostic() {
     );
     world.share_light_pending = true;
     let mut rw = RenderWorld::new();
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let mut scene = Scene { world, rw };
     let cpu_w = cpu_render(
         &mut scene,
@@ -1383,9 +1409,12 @@ fn sharelight_wall_run_cpu_vs_gpu_diagnostic() {
         .expect("booth");
     paint_flat(&mut booth, BOOTH_RED);
     let mut rw = RenderWorld::new();
-    rw.set_wall_model(&world, 0, 2, 2, Some(SceneModel::Model(wall)), None);
-    rw.set_sprite_model(&world, sprite_index, Some(SceneModel::Model(booth)));
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.set_wall_model(&world, 0, 2, 2, Some(SceneModel::Model(wall)), None)
+        .expect("unscoped south wall stays within its render budget");
+    rw.set_sprite_model(&world, sprite_index, Some(SceneModel::Model(booth)))
+        .expect("unscoped booth sprite stays within its render budget");
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let mut pix = Pix3DDraw::default();
     pix.set_clipping(512, 334);
     let mut mesh = SceneMesh::default();
@@ -1401,7 +1430,8 @@ fn sharelight_wall_run_cpu_vs_gpu_diagnostic() {
         0,
         160,
         &mut mesh,
-    );
+    )
+    .unwrap();
     let gpu_red = backend.render_scene_for_test(&mesh, &pix);
     save_ppm(&gpu_red, "/tmp/gpu_depth_gpu_south_red.ppm");
     let (red, green, other) = count_rgb(&gpu_red);
@@ -1460,15 +1490,18 @@ fn make_same_tile_west(include_wall: bool, include_booth: bool) -> Scene {
             tile_z,
             Some(SceneModel::Model(wall)),
             None,
-        );
+        )
+        .expect("unscoped west wall stays within its render budget");
     }
     if include_booth {
         let sprite_index = world.last_sprite_index().expect("booth sprite");
         let mut booth = prep_model(BOOTH_MODEL, LocAngle::EAST);
         paint_flat(&mut booth, BOOTH_RED);
-        rw.set_sprite_model(&world, sprite_index, Some(SceneModel::Model(booth)));
+        rw.set_sprite_model(&world, sprite_index, Some(SceneModel::Model(booth)))
+            .expect("unscoped booth sprite stays within its render budget");
     }
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     Scene { world, rw }
 }
 
@@ -1577,20 +1610,18 @@ fn same_tile_west_wall_occludes_booth() {
 }
 
 fn flat_quad(half_width: i32, top: i32, bottom: i32, z: i32, shade: i32) -> Model {
-    let mut model = Model {
-        num_points: 4,
-        point_x: Some(vec![-half_width, half_width, half_width, -half_width]),
-        point_y: Some(vec![top, top, bottom, bottom]),
-        point_z: Some(vec![z; 4]),
-        num_faces: 2,
-        face_vertex_a: Some(vec![0, 0]),
-        face_vertex_b: Some(vec![1, 2]),
-        face_vertex_c: Some(vec![2, 3]),
-        face_colour_a: Some(vec![shade; 2]),
-        face_colour_b: Some(vec![shade; 2]),
-        face_colour_c: Some(vec![shade; 2]),
-        ..Default::default()
-    };
+    let mut model = Model::default();
+    model.num_points = 4;
+    model.point_x = Some(vec![-half_width, half_width, half_width, -half_width]);
+    model.point_y = Some(vec![top, top, bottom, bottom]);
+    model.point_z = Some(vec![z; 4]);
+    model.num_faces = 2;
+    model.face_vertex_a = Some(vec![0, 0]);
+    model.face_vertex_b = Some(vec![1, 2]);
+    model.face_vertex_c = Some(vec![2, 3]);
+    model.face_colour_a = Some(vec![shade; 2]);
+    model.face_colour_b = Some(vec![shade; 2]);
+    model.face_colour_c = Some(vec![shade; 2]);
     model.calc_bounding_cylinder();
     model
 }
@@ -1643,7 +1674,8 @@ fn embedded_decor_scene() -> Scene {
         tile_z,
         Some(SceneModel::Model(flat_quad(64, -10, -230, 0, WALL_GREEN))),
         None,
-    );
+    )
+    .expect("unscoped embedded wall stays within its render budget");
     {
         rw.set_decor_model(
             &world,
@@ -1651,9 +1683,11 @@ fn embedded_decor_scene() -> Scene {
             tile_x,
             tile_z,
             SceneModel::Model(flat_quad(48, -10, -230, 16, BOOTH_RED)),
-        );
+        )
+        .expect("unscoped embedded decor stays within its render budget");
     }
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     Scene { world, rw }
 }
 
@@ -1669,19 +1703,22 @@ fn wall_decor_composes_like_the_cpu_painter() {
     let mut depth_pix = Pix3DDraw::default();
     depth_pix.set_clipping(SCENE_W as i32, SCENE_H as i32);
     let mut depth_mesh = SceneMesh::default();
-    depth_scene.rw.capture_scene(
-        &mut depth_scene.world,
-        &mut depth_pix,
-        &Cache::default(),
-        0,
-        eye_x,
-        eye_y,
-        eye_z,
-        3,
-        yaw,
-        pitch,
-        &mut depth_mesh,
-    );
+    depth_scene
+        .rw
+        .capture_scene(
+            &mut depth_scene.world,
+            &mut depth_pix,
+            &Cache::default(),
+            0,
+            eye_x,
+            eye_y,
+            eye_z,
+            3,
+            yaw,
+            pitch,
+            &mut depth_mesh,
+        )
+        .unwrap();
     let (wall_min_z, wall_max_z, wall_vertices) = shade_z_range(&depth_mesh, WALL_GREEN);
     let (decor_min_z, decor_max_z, decor_vertices) = shade_z_range(&depth_mesh, BOOTH_RED);
     assert_eq!((wall_vertices, decor_vertices), (6, 6));

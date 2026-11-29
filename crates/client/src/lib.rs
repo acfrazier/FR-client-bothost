@@ -16,6 +16,8 @@ pub mod render;
 pub mod session;
 pub mod sound;
 #[cfg(test)]
+mod test_allocator;
+#[cfg(test)]
 pub(crate) mod test_support;
 pub mod transport;
 pub mod unpack;

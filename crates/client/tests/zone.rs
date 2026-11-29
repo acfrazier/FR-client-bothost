@@ -37,13 +37,11 @@ use client::dash3d::{
 #[test]
 fn rotate_x_axis_90_swaps_y_and_z() {
     let _r = Renderer::new(false);
-    let mut m = Model {
-        num_points: 1,
-        point_x: Some(vec![0]),
-        point_y: Some(vec![128]),
-        point_z: Some(vec![0]),
-        ..Default::default()
-    };
+    let mut m = Model::default();
+    m.num_points = 1;
+    m.point_x = Some(vec![0]);
+    m.point_y = Some(vec![128]);
+    m.point_z = Some(vec![0]);
     m.rotate_x_axis(512); // 90° in 2048-circle; sin≈65536, cos≈0
     let y = m.point_y.as_ref().unwrap()[0];
     let z = m.point_z.as_ref().unwrap()[0];
@@ -315,9 +313,10 @@ fn change_loc_unchecked_wall_straight_with_anim_sets_wall() {
     );
     // The animated model is materialised lazily on the render side.
     let mut rw = RenderWorld::new();
-    rw.resolve_tile(&world, &cache, 0, 0, 2, 2);
+    rw.resolve_tile(&world, &cache, 0, 0, 2, 2).unwrap();
     assert!(matches!(
-        rw.wall_model1(&world, &cache, 0, 0, 2, 2),
+        rw.wall_model1(&world, &cache, 0, 0, 2, 2)
+            .expect("unscoped wall lookup stays within its render budget"),
         Some(SceneModel::LocAnim(_))
     ));
 }
@@ -486,9 +485,11 @@ fn loc_anim_replaces_wall_model1() {
     assert_eq!(wall.h_ne, 300);
     assert_eq!(wall.h_nw, 400);
     let mut rw = RenderWorld::new();
-    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1);
+    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .unwrap();
     let SceneModel::LocAnim(anim) = rw
         .wall_model1(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .unwrap()
         .expect("model1 set")
     else {
         panic!("model1 should be LocAnim");
@@ -523,9 +524,11 @@ fn loc_anim_wall_door_animates_both_models() {
     assert_eq!(wall.anim_shape, 2);
     assert_eq!(wall.anim_angle, 0);
     let mut rw = RenderWorld::new();
-    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1);
+    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .unwrap();
     let SceneModel::LocAnim(m1) = rw
         .wall_model1(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .unwrap()
         .expect("model1 set")
     else {
         panic!("model1 should be LocAnim");
@@ -533,6 +536,7 @@ fn loc_anim_wall_door_animates_both_models() {
     let (m1_shape, m1_angle) = (m1.shape, m1.angle);
     let SceneModel::LocAnim(m2) = rw
         .wall_model2(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .unwrap()
         .expect("model2 set")
     else {
         panic!("model2 should be LocAnim");
@@ -567,13 +571,16 @@ fn loc_anim_door_packet_overrides_non_door_placement() {
     let wall = c.world.get_wall(0, 1, 1).expect("wall present");
     assert_eq!(wall.anim_shape, 2);
     let mut rw = RenderWorld::new();
-    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1);
+    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .unwrap();
     let m1_anim = matches!(
-        rw.wall_model1(&c.world, &c.cache, c.loop_cycle, 0, 1, 1),
+        rw.wall_model1(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+            .expect("unscoped wall lookup stays within its render budget"),
         Some(SceneModel::LocAnim(_))
     );
     let m2_anim = matches!(
-        rw.wall_model2(&c.world, &c.cache, c.loop_cycle, 0, 1, 1),
+        rw.wall_model2(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+            .expect("unscoped wall lookup stays within its render budget"),
         Some(SceneModel::LocAnim(_))
     );
     assert!(m1_anim, "model1 must animate");
@@ -615,9 +622,11 @@ fn loc_anim_wall_decor_uses_tile_xz() {
         (100, 200, 300, 400)
     );
     let mut rw = RenderWorld::new();
-    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 2, 5);
+    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 2, 5)
+        .unwrap();
     let model = rw
         .decor_model(&c.world, &c.cache, c.loop_cycle, 0, 2, 5)
+        .unwrap()
         .expect("decor model set");
     assert!(matches!(model, SceneModel::LocAnim(_)));
 }
@@ -649,6 +658,7 @@ fn loc_anim_scene_remaps_shape_11_to_10() {
     let mut rw = RenderWorld::new();
     let SceneModel::LocAnim(anim) = rw
         .sprite_model(&c.world, &c.cache, c.loop_cycle, index)
+        .unwrap()
         .expect("sprite model set")
     else {
         panic!("sprite model should be LocAnim");
@@ -676,9 +686,11 @@ fn loc_anim_ground_decor_model() {
     assert_eq!(gd.anim_seq, 0);
     assert_eq!(gd.anim_shape, 22);
     let mut rw = RenderWorld::new();
-    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1);
+    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .unwrap();
     let SceneModel::LocAnim(anim) = rw
         .gd_model(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .unwrap()
         .expect("gd model set")
     else {
         panic!("gd model should be LocAnim");

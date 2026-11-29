@@ -556,7 +556,9 @@ fn player_pk_prayer_and_hint_stack_use_distinct_377_tables() {
     let npc = client.npc[0].as_ref().unwrap();
     let (npc_x, npc_y) = renderer.project_overlay(&client, npc.x, npc.z, npc.height + 15);
 
-    renderer.entity_overlays(&mut client);
+    renderer
+        .entity_overlays(&mut client)
+        .expect("the render budget admits the fixture");
 
     let pixels = &renderer.area_game.as_ref().unwrap().pixels;
     assert_eq!(pixel(pixels, 512, player_x - 12, player_y - 30), 0xFF0000);
@@ -584,7 +586,9 @@ fn multiway_overlay_uses_java_377_sprite_and_preserves_legacy_rendering() {
         client.in_multizone = 1;
         let mut renderer = renderer();
         renderer.media = media.clone();
-        renderer.other_overlays(&mut client);
+        renderer
+            .other_overlays(&mut client)
+            .expect("the render budget admits the fixture");
         assert_eq!(
             renderer.area_game.as_ref().unwrap().pixels[296 * 512 + 472],
             expected

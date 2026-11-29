@@ -88,17 +88,15 @@ fn flat_world() -> World {
 /// model textures (ids 7 and 12) — the multi-texture case. Each face maps
 /// the quad through texture-mapping vertices 0/1/2.
 fn textured_wall_model() -> client::dash3d::Model {
-    let mut model = client::dash3d::Model {
-        num_points: 4,
-        point_x: Some(vec![-60, 60, 60, -60]),
-        point_y: Some(vec![0, 0, -180, -180]),
-        point_z: Some(vec![0, 0, 0, 0]),
-        num_faces: 2,
-        face_vertex_a: Some(vec![0, 0]),
-        face_vertex_b: Some(vec![1, 2]),
-        face_vertex_c: Some(vec![2, 3]),
-        ..Default::default()
-    };
+    let mut model = client::dash3d::Model::default();
+    model.num_points = 4;
+    model.point_x = Some(vec![-60, 60, 60, -60]);
+    model.point_y = Some(vec![0, 0, -180, -180]);
+    model.point_z = Some(vec![0, 0, 0, 0]);
+    model.num_faces = 2;
+    model.face_vertex_a = Some(vec![0, 0]);
+    model.face_vertex_b = Some(vec![1, 2]);
+    model.face_vertex_c = Some(vec![2, 3]);
     // `renderType & 0x3 == 2` = textured; `>> 2` = texture-vertex index 0.
     model.face_render_type = Some(vec![2, 2]);
     model.face_colour = Some(vec![TEXTURE_RED, TEXTURE_BLUE]);
@@ -205,25 +203,23 @@ fn address_probe_model(texture: i32, vertical_wrap_probe: bool) -> client::dash3
         points_y.extend([90, 90, -270]);
     }
     points_z.extend([0; 3]);
-    let mut model = client::dash3d::Model {
-        num_points: 7,
-        point_x: Some(points_x),
-        point_y: Some(points_y),
-        point_z: Some(points_z),
-        num_faces: 2,
-        face_vertex_a: Some(vec![0, 0]),
-        face_vertex_b: Some(vec![1, 2]),
-        face_vertex_c: Some(vec![2, 3]),
-        face_render_type: Some(vec![2, 2]),
-        face_colour: Some(vec![texture, texture]),
-        face_colour_a: Some(vec![TEX_SHADE, TEX_SHADE]),
-        face_colour_b: Some(vec![TEX_SHADE, TEX_SHADE]),
-        face_colour_c: Some(vec![TEX_SHADE, TEX_SHADE]),
-        face_texture_p: Some(vec![4]),
-        face_texture_m: Some(vec![5]),
-        face_texture_n: Some(vec![6]),
-        ..Default::default()
-    };
+    let mut model = client::dash3d::Model::default();
+    model.num_points = 7;
+    model.point_x = Some(points_x);
+    model.point_y = Some(points_y);
+    model.point_z = Some(points_z);
+    model.num_faces = 2;
+    model.face_vertex_a = Some(vec![0, 0]);
+    model.face_vertex_b = Some(vec![1, 2]);
+    model.face_vertex_c = Some(vec![2, 3]);
+    model.face_render_type = Some(vec![2, 2]);
+    model.face_colour = Some(vec![texture, texture]);
+    model.face_colour_a = Some(vec![TEX_SHADE, TEX_SHADE]);
+    model.face_colour_b = Some(vec![TEX_SHADE, TEX_SHADE]);
+    model.face_colour_c = Some(vec![TEX_SHADE, TEX_SHADE]);
+    model.face_texture_p = Some(vec![4]);
+    model.face_texture_m = Some(vec![5]);
+    model.face_texture_n = Some(vec![6]);
     model.calc_bounding_cylinder();
     model
 }
@@ -249,9 +245,11 @@ fn probe_mesh(
     let mut rw = RenderWorld::new();
     if let Some(model) = model {
         world.set_wall(0, 1, 2, 2000, 8, 0, 0, 0, 0, 0, 0, 0);
-        rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None);
+        rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None)
+            .expect("unscoped probe wall stays within its render budget");
     }
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let mut mesh = SceneMesh::default();
     rw.capture_scene(
         &mut world,
@@ -265,7 +263,8 @@ fn probe_mesh(
         0,
         128,
         &mut mesh,
-    );
+    )
+    .unwrap();
     mesh
 }
 
@@ -320,9 +319,11 @@ fn filter_probe_mesh(
             2,
             Some(SceneModel::Model(filter_probe_model(texture))),
             None,
-        );
+        )
+        .expect("unscoped filter probe wall stays within its render budget");
     }
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let mut mesh = SceneMesh::default();
     rw.capture_scene(
         &mut world,
@@ -336,7 +337,8 @@ fn filter_probe_mesh(
         0,
         128,
         &mut mesh,
-    );
+    )
+    .unwrap();
     mesh
 }
 
@@ -376,14 +378,17 @@ fn animated_frame(
     client.cam_pitch = 128;
     client.world = flat_world();
     client.world.set_wall(0, 1, 2, 2000, 8, 0, 0, 0, 0, 0, 0, 0);
-    renderer.world.set_wall_model(
-        &client.world,
-        0,
-        1,
-        2,
-        Some(SceneModel::Model(animated_wall_model())),
-        None,
-    );
+    renderer
+        .world
+        .set_wall_model(
+            &client.world,
+            0,
+            1,
+            2,
+            Some(SceneModel::Model(animated_wall_model())),
+            None,
+        )
+        .expect("unscoped animated wall stays within its render budget");
     renderer.pix3d.textures[TEXTURE_ANIMATED as usize] = Some(animated_texture());
     renderer.pix3d.tex_pal[TEXTURE_ANIMATED as usize] = Some(vec![0, 0xff0000, 0x00ff00]);
     renderer.pix3d.cycle = 41;
@@ -426,8 +431,10 @@ fn textured_wall_mesh(
         2,
         Some(SceneModel::Model(textured_wall_model())),
         None,
-    );
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    )
+    .expect("unscoped textured wall stays within its render budget");
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let mut mesh = SceneMesh::default();
     rw.capture_scene(
         &mut world,
@@ -441,7 +448,8 @@ fn textured_wall_mesh(
         0,
         128,
         &mut mesh,
-    );
+    )
+    .unwrap();
     (rw, world, mesh)
 }
 
@@ -460,7 +468,7 @@ fn textured_model_mesh_carries_tex_id_and_uv() {
     let mut saw_nonzero_u = false;
     let mut saw_nonzero_v = false;
     for v in vertices.iter() {
-        let tex_plus = v.uv_tex & 0xffff;
+        let tex_plus = u32::from(v.texture_id_plus_one());
         if tex_plus == TEXTURE_RED as u32 + 1 {
             found_red = true;
         }
@@ -468,18 +476,22 @@ fn textured_model_mesh_carries_tex_id_and_uv() {
             found_blue = true;
         }
         if tex_plus != 0 {
-            // A textured vertex packs texture id + 1 in the low 16 bits and
-            // the fixed-point u in the high 16 bits, plus the raw shade.
+            // The compact vertex preserves the texture layer, signed
+            // fixed-point UV and raw shade independently.
             assert_eq!(
-                (v.abhsl & 0xffff) as i32,
+                i32::from(v.shade()),
                 TEX_SHADE,
                 "a textured vertex carries the raw shade"
             );
-            saw_nonzero_u |= (v.uv_tex >> 16) != 0;
-            saw_nonzero_v |= v.v != 0;
+            saw_nonzero_u |= v.texture_uv()[0] != 0;
+            saw_nonzero_v |= v.texture_uv()[1] != 0;
         } else {
-            assert_eq!(v.uv_tex, 0, "untextured vertices carry no texture");
-            assert_eq!(v.v, 0, "untextured vertices carry no v");
+            assert_eq!(
+                v.texture_id_plus_one(),
+                0,
+                "untextured vertices carry no texture"
+            );
+            assert_eq!(v.texture_uv(), [0, 0], "untextured vertices carry no UV");
         }
     }
     assert!(found_red, "the red-textured face must be in the mesh");
@@ -521,8 +533,10 @@ fn textured_type3_face_carries_tex_id_and_uv() {
     let mut model = textured_wall_model();
     // Both faces textured with a flat shade (renderType = 3 | 0<<2).
     model.face_render_type = Some(vec![3, 3]);
-    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None);
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None)
+        .expect("unscoped type-3 wall stays within its render budget");
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let mut mesh = SceneMesh::default();
     rw.capture_scene(
         &mut world,
@@ -536,14 +550,15 @@ fn textured_type3_face_carries_tex_id_and_uv() {
         0,
         128,
         &mut mesh,
-    );
+    )
+    .unwrap();
 
     let mut textured = 0usize;
     for v in mesh.vertices() {
-        if v.uv_tex & 0xffff != 0 {
+        if v.texture_id_plus_one() != 0 {
             textured += 1;
             assert_eq!(
-                (v.abhsl & 0xffff) as i32,
+                i32::from(v.shade()),
                 TEX_SHADE,
                 "a type-3 textured vertex carries the flat shade"
             );
@@ -568,23 +583,23 @@ fn wall_face_crossing_the_near_plane_still_emits() {
     let mut world = flat_world();
     world.set_wall(0, 1, 2, 2000, 8, 0, 0, 0, 0, 0, 0, 0);
     let mut rw = RenderWorld::new();
-    let mut model = client::dash3d::Model {
-        num_points: 4,
-        point_x: Some(vec![-60, 60, 60, -60]),
-        point_y: Some(vec![0, 0, -180, -180]),
-        point_z: Some(vec![0, 0, 0, 0]),
-        num_faces: 2,
-        face_vertex_a: Some(vec![0, 0]),
-        face_vertex_b: Some(vec![1, 2]),
-        face_vertex_c: Some(vec![2, 3]),
-        face_colour_a: Some(vec![SHADE, SHADE]),
-        face_colour_b: Some(vec![SHADE, SHADE]),
-        face_colour_c: Some(vec![SHADE, SHADE]),
-        ..Default::default()
-    };
+    let mut model = client::dash3d::Model::default();
+    model.num_points = 4;
+    model.point_x = Some(vec![-60, 60, 60, -60]);
+    model.point_y = Some(vec![0, 0, -180, -180]);
+    model.point_z = Some(vec![0, 0, 0, 0]);
+    model.num_faces = 2;
+    model.face_vertex_a = Some(vec![0, 0]);
+    model.face_vertex_b = Some(vec![1, 2]);
+    model.face_vertex_c = Some(vec![2, 3]);
+    model.face_colour_a = Some(vec![SHADE, SHADE]);
+    model.face_colour_b = Some(vec![SHADE, SHADE]);
+    model.face_colour_c = Some(vec![SHADE, SHADE]);
     model.calc_bounding_cylinder();
-    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None);
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None)
+        .expect("unscoped near-plane wall stays within its render budget");
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     // Camera 40 units in front of the wall (z=320): the base is in front
     // of the near plane, the top vertices behind it.
     let mut mesh = SceneMesh::default();
@@ -600,14 +615,15 @@ fn wall_face_crossing_the_near_plane_still_emits() {
         0,
         128,
         &mut mesh,
-    );
+    )
+    .unwrap();
 
     let mut wall_verts = 0usize;
     for v in mesh.vertices() {
-        if (v.abhsl & 0xffff) as i32 == SHADE {
+        if i32::from(v.shade()) == SHADE {
             wall_verts += 1;
             assert!(
-                v.z >= 50.0,
+                v.position()[2] >= 50,
                 "clipped wall vertices must stay on the near plane or in front"
             );
         }
@@ -629,27 +645,27 @@ fn gpu_gouraud_face_shades_like_the_colour_table() {
         return;
     };
     // A one-face gouraud wall with a known 16-bit shade.
-    let mut model = client::dash3d::Model {
-        num_points: 4,
-        point_x: Some(vec![-60, 60, 60, -60]),
-        point_y: Some(vec![0, 0, -180, -180]),
-        point_z: Some(vec![0, 0, 0, 0]),
-        num_faces: 2,
-        face_vertex_a: Some(vec![0, 0]),
-        face_vertex_b: Some(vec![1, 2]),
-        face_vertex_c: Some(vec![2, 3]),
-        face_colour_a: Some(vec![SHADE, SHADE]),
-        face_colour_b: Some(vec![SHADE, SHADE]),
-        face_colour_c: Some(vec![SHADE, SHADE]),
-        ..Default::default()
-    };
+    let mut model = client::dash3d::Model::default();
+    model.num_points = 4;
+    model.point_x = Some(vec![-60, 60, 60, -60]);
+    model.point_y = Some(vec![0, 0, -180, -180]);
+    model.point_z = Some(vec![0, 0, 0, 0]);
+    model.num_faces = 2;
+    model.face_vertex_a = Some(vec![0, 0]);
+    model.face_vertex_b = Some(vec![1, 2]);
+    model.face_vertex_c = Some(vec![2, 3]);
+    model.face_colour_a = Some(vec![SHADE, SHADE]);
+    model.face_colour_b = Some(vec![SHADE, SHADE]);
+    model.face_colour_c = Some(vec![SHADE, SHADE]);
     model.calc_bounding_cylinder();
 
     let mut world = flat_world();
     world.set_wall(0, 1, 2, 2000, 8, 0, 0, 0, 0, 0, 0, 0);
     let mut rw = RenderWorld::new();
-    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None);
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None)
+        .expect("unscoped gouraud wall stays within its render budget");
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let mut pix = Pix3DDraw::default();
     pix.set_clipping(512, 334);
     let mut mesh = SceneMesh::default();
@@ -665,7 +681,8 @@ fn gpu_gouraud_face_shades_like_the_colour_table() {
         0,
         128,
         &mut mesh,
-    );
+    )
+    .unwrap();
     let scene = backend.render_scene_for_test(&mesh, &pix);
 
     let expected = Pix3D::colour_table()[SHADE as usize];
@@ -772,8 +789,10 @@ fn gpu_textured_shade_scales_texel_brightness() {
         model.face_colour_a = Some(vec![shade, shade]);
         model.face_colour_b = Some(vec![shade, shade]);
         model.face_colour_c = Some(vec![shade, shade]);
-        rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None);
-        rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+        rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None)
+            .expect("unscoped shaded wall stays within its render budget");
+        rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+            .unwrap();
         let mut mesh = SceneMesh::default();
         rw.capture_scene(
             &mut world,
@@ -787,7 +806,8 @@ fn gpu_textured_shade_scales_texel_brightness() {
             0,
             128,
             &mut mesh,
-        );
+        )
+        .unwrap();
         let scene = backend.render_scene_for_test(&mesh, &pix);
 
         // The red-dominant pixels are the textured wall (the ground shades
@@ -826,8 +846,10 @@ fn gpu_render_clamps_out_of_range_tex_id() {
     let mut rw = RenderWorld::new();
     let mut model = textured_wall_model();
     model.face_colour = Some(vec![60, 60]); // both faces past the 50-texture range
-    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None);
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None)
+        .expect("unscoped clamped-id wall stays within its render budget");
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let mut mesh = SceneMesh::default();
     rw.capture_scene(
         &mut world,
@@ -841,7 +863,8 @@ fn gpu_render_clamps_out_of_range_tex_id() {
         0,
         128,
         &mut mesh,
-    );
+    )
+    .unwrap();
 
     let Ok(mut backend) = GpuBackend::try_new() else {
         eprintln!("no adapter on this machine; the clamped-tex-id render check skips");
@@ -885,8 +908,10 @@ fn gpu_lowmem_texture_samples_the_full_128px_layer() {
     let mut rw = RenderWorld::new();
     let mut model = textured_wall_model();
     model.face_colour = Some(vec![TEXTURE_QUAD, TEXTURE_QUAD]);
-    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None);
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None)
+        .expect("unscoped quadrant wall stays within its render budget");
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let mut mesh = SceneMesh::default();
     rw.capture_scene(
         &mut world,
@@ -900,7 +925,8 @@ fn gpu_lowmem_texture_samples_the_full_128px_layer() {
         0,
         128,
         &mut mesh,
-    );
+    )
+    .unwrap();
 
     // Mesh-level: the textured vertices' fixed-point UV must span the full
     // 128px layer in both axes even on the low-mem path (a scale-64 bug caps
@@ -910,10 +936,10 @@ fn gpu_lowmem_texture_samples_the_full_128px_layer() {
     for v in mesh
         .vertices()
         .iter()
-        .filter(|v| (v.uv_tex & 0xffff) == (TEXTURE_QUAD as u32 + 1))
+        .filter(|v| u32::from(v.texture_id_plus_one()) == TEXTURE_QUAD as u32 + 1)
     {
-        max_u = max_u.max(v.uv_tex >> 16);
-        max_v = max_v.max(v.v);
+        max_u = max_u.max(u32::from(v.texture_uv()[0] as u16));
+        max_v = max_v.max(u32::from(v.texture_uv()[1] as u16));
     }
     assert!(
         max_u > 220 && max_v > 220,
@@ -1361,14 +1387,16 @@ fn composite_lands_the_scene_in_the_full_frame() {
     c.menu_height = 120;
     c.world = flat_world();
     c.world.set_wall(0, 1, 2, 2000, 8, 0, 0, 0, 0, 0, 0, 0);
-    r.world.set_wall_model(
-        &c.world,
-        0,
-        1,
-        2,
-        Some(SceneModel::Model(textured_wall_model())),
-        None,
-    );
+    r.world
+        .set_wall_model(
+            &c.world,
+            0,
+            1,
+            2,
+            Some(SceneModel::Model(textured_wall_model())),
+            None,
+        )
+        .expect("unscoped game-draw wall stays within its render budget");
     r.pix3d.textures[TEXTURE_RED as usize] = Some(solid_texture(0xff0000));
     r.pix3d.tex_pal[TEXTURE_RED as usize] = Some(vec![0, 0xff0000]);
     r.pix3d.textures[TEXTURE_BLUE as usize] = Some(solid_texture(0x0000ff));
@@ -1377,7 +1405,7 @@ fn composite_lands_the_scene_in_the_full_frame() {
     let FrameOutput::Texture(handle) = r.game_draw(&mut c) else {
         panic!("finish must return the full-frame texture");
     };
-    assert_eq!((handle.width, handle.height), (765, 503));
+    assert_eq!((handle.width(), handle.height()), (765, 503));
     let pixels = handle.read_back();
     // Nothing outside the frame's own bounds.
     assert_eq!(pixels.len(), 765 * 503);
@@ -1668,10 +1696,11 @@ fn client(cache_dir: &std::path::Path) -> isolation::IsolatedClient {
     )
 }
 
-/// The `GpuVertex` layout stays `bytemuck`-clean for the raw upload (the
-/// extra UV/shade/tex-id fields must not break the Pod contract).
+/// The compact `GpuVertex` stays `bytemuck`-clean with its exact upload stride.
 #[test]
 fn gpu_vertex_stays_pod() {
     fn assert_pod<T: bytemuck::Pod + bytemuck::Zeroable>() {}
     assert_pod::<GpuVertex>();
+    assert_eq!(std::mem::size_of::<GpuVertex>(), 16);
+    assert_eq!(std::mem::align_of::<GpuVertex>(), 4);
 }

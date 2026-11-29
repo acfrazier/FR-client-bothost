@@ -288,19 +288,22 @@ fn entity_hints_select_revision_377_sprites_and_keep_legacy_indices() {
     add_npc_hint_target(&mut r377);
 
     r377.loop_cycle = 0;
-    r.entity_overlays(&mut r377);
+    r.entity_overlays(&mut r377)
+        .expect("the render budget admits the fixture");
     assert!(pixels(&r).contains(&R377_NPC_HINT));
     assert!(!pixels(&r).contains(&OLD_NPC_HINT));
 
     clear(&mut r);
     r377.loop_cycle = 10;
-    r.entity_overlays(&mut r377);
+    r.entity_overlays(&mut r377)
+        .expect("the render budget admits the fixture");
     assert!(!pixels(&r).contains(&R377_NPC_HINT));
 
     clear(&mut r);
     let mut player_377 = client(ClientRevision::R377);
     add_player_hint_target(&mut player_377);
-    r.entity_overlays(&mut player_377);
+    r.entity_overlays(&mut player_377)
+        .expect("the render budget admits the fixture");
     assert!(pixels(&r).contains(&R377_PLAYER_HINT));
     assert!(!pixels(&r).contains(&OLD_PLAYER_HINT));
 
@@ -308,14 +311,16 @@ fn entity_hints_select_revision_377_sprites_and_keep_legacy_indices() {
         clear(&mut r);
         let mut legacy = client(revision);
         add_npc_hint_target(&mut legacy);
-        r.entity_overlays(&mut legacy);
+        r.entity_overlays(&mut legacy)
+            .expect("the render budget admits the fixture");
         assert!(pixels(&r).contains(&OLD_NPC_HINT));
         assert!(!pixels(&r).contains(&R377_NPC_HINT));
 
         clear(&mut r);
         let mut legacy_player = client(revision);
         add_player_hint_target(&mut legacy_player);
-        r.entity_overlays(&mut legacy_player);
+        r.entity_overlays(&mut legacy_player)
+            .expect("the render budget admits the fixture");
         assert!(pixels(&r).contains(&OLD_PLAYER_HINT));
         assert!(!pixels(&r).contains(&R377_PLAYER_HINT));
     }
@@ -588,7 +593,8 @@ fn tutorial_banner_animation_and_projection_match_client_java_377() {
         let mut pixels = vec![BACKGROUND; 512 * 334];
         {
             let mut surface = Pix2D::with_pixels(&mut pixels, 512, 334);
-            r.draw_interface(&mut c, ROOT_ID as i32, 0, 0, 0, &mut surface);
+            r.draw_interface(&mut c, ROOT_ID as i32, 0, 0, 0, &mut surface)
+                .expect("the render budget admits the fixture");
         }
         let actual_bbox =
             raster_bbox(&pixels, 512, BACKGROUND).expect("tutorial banner rasterized");
@@ -779,15 +785,18 @@ fn location_morph_models_are_dynamic_without_an_animation() {
     );
     let index = world.last_sprite_index().unwrap();
     let mut render = RenderWorld::new();
-    let Some(SceneModel::LocAnim(anim)) = render.sprite_model(&world, &cache, 0, index) else {
+    let Some(SceneModel::LocAnim(anim)) = render.sprite_model(&world, &cache, 0, index).unwrap()
+    else {
         panic!("opcode 77 requires a dynamic source even when the root has no models or sequence");
     };
     assert!(anim.anim.is_none());
     let (_, _, _, _, empty) = render
         .loc_model_at_with_varps(&world, &cache, 0, &[0], 0, 1, 1, 0)
+        .unwrap()
         .unwrap();
     let (_, _, _, _, full) = render
         .loc_model_at_with_varps(&world, &cache, 1, &[1], 0, 1, 1, 0)
+        .unwrap()
         .unwrap();
     let expected_full: Vec<_> = vertices(&empty)
         .into_iter()
@@ -800,6 +809,7 @@ fn location_morph_models_are_dynamic_without_an_animation() {
     );
     assert!(render
         .loc_model_at_with_varps(&world, &cache, 2, &[2], 0, 1, 1, 0)
+        .unwrap()
         .is_none());
 
     cache.seqs.push(SeqType {

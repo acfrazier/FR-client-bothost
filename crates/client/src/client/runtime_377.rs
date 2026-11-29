@@ -4026,6 +4026,7 @@ mod tests {
         let mut renderer = crate::render::RenderWorld::new();
         match renderer
             .wall_model2(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+            .expect("the render budget admits the fixture")
             .expect("cold resolution reconstructs prior field1538")
         {
             crate::dash3d::SceneModel::LocAnim(anim) => {
@@ -4126,16 +4127,18 @@ mod tests {
         let mut client = legacy_wall_animation_client(revision);
         let static_model2 = std::sync::Arc::new(crate::dash3d::Model::default());
         let mut renderer = crate::render::RenderWorld::new();
-        renderer.set_wall_model(
-            &client.world,
-            0,
-            12,
-            19,
-            None,
-            Some(crate::dash3d::SceneModel::Shared(std::sync::Arc::clone(
-                &static_model2,
-            ))),
-        );
+        renderer
+            .set_wall_model(
+                &client.world,
+                0,
+                12,
+                19,
+                None,
+                Some(crate::dash3d::SceneModel::Shared(std::sync::Arc::clone(
+                    &static_model2,
+                ))),
+            )
+            .expect("wall model fits the render budget");
 
         dispatch_legacy_wall_loc_anim(
             &mut client,
@@ -4145,7 +4148,9 @@ mod tests {
             4,
         );
         assert_wall_anim(
-            renderer.wall_model1(&client.world, &client.cache, client.loop_cycle, 0, 12, 19),
+            renderer
+                .wall_model1(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+                .expect("wall model resolves within the render budget"),
             4,
             crate::dash3d::LocShape::WALL_STRAIGHT,
             1,
@@ -4154,7 +4159,9 @@ mod tests {
         );
         assert!(
             matches!(
-                renderer.wall_model2(&client.world, &client.cache, client.loop_cycle, 0, 12, 19),
+                renderer
+                .wall_model2(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+                .expect("wall model resolves within the render budget"),
                 Some(crate::dash3d::SceneModel::Shared(model))
                     if std::sync::Arc::ptr_eq(model, &static_model2)
             ),
@@ -4168,7 +4175,9 @@ mod tests {
         client.groundh[0][12][20] = 800;
         dispatch_legacy_wall_loc_anim(&mut client, revision, crate::dash3d::LocShape::WALL_L, 3, 5);
         assert_wall_anim(
-            renderer.wall_model1(&client.world, &client.cache, client.loop_cycle, 0, 12, 19),
+            renderer
+                .wall_model1(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+                .expect("wall model resolves within the render budget"),
             5,
             2,
             7,
@@ -4176,7 +4185,9 @@ mod tests {
             104,
         );
         assert_wall_anim(
-            renderer.wall_model2(&client.world, &client.cache, client.loop_cycle, 0, 12, 19),
+            renderer
+                .wall_model2(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+                .expect("wall model resolves within the render budget"),
             5,
             2,
             0,
@@ -4197,7 +4208,9 @@ mod tests {
             6,
         );
         assert_wall_anim(
-            renderer.wall_model1(&client.world, &client.cache, client.loop_cycle, 0, 12, 19),
+            renderer
+                .wall_model1(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+                .expect("wall model resolves within the render budget"),
             6,
             crate::dash3d::LocShape::WALL_STRAIGHT,
             2,
@@ -4205,7 +4218,9 @@ mod tests {
             108,
         );
         assert_wall_anim(
-            renderer.wall_model2(&client.world, &client.cache, client.loop_cycle, 0, 12, 19),
+            renderer
+                .wall_model2(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+                .expect("wall model resolves within the render budget"),
             5,
             2,
             0,
