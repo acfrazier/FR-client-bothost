@@ -222,9 +222,9 @@ fn java_all_five_shake_axes_are_frame_local_and_seeded() {
 
 #[test]
 fn camera_dispatch_interpolation_and_shake_allocate_nothing() {
-    // Camera state remains allocation-free. The lazy instance descriptor
-    // and bounded render-budget/paint owners measure 29,016 inline bytes,
-    // with the same 64 bytes of headroom as before render reconciliation.
+    // Camera state remains allocation-free. On macOS/arm64 the inline Client
+    // grows from 28,968 to 29,016 bytes: 48 bytes for nav_debug_charge and
+    // nav_debug_limit. The cap retains 64 bytes of headroom on that platform.
     // The 676-entry instance grid remains boxed until its packet is decoded.
     #[cfg(target_pointer_width = "64")]
     assert!(std::mem::size_of::<Client>() <= 29_080);
