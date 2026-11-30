@@ -1104,8 +1104,15 @@ mod tests {
         // rebuilds an unlit model) is observable through the wall accessor.
         let mut marked = Model::load(100).expect("model 100 decodes");
         marked.face_colour_a = Some(vec![12345]);
-        rw.set_wall_model(&world, 0, 0, 0, Some(SceneModel::Model(marked.into())), None)
-            .expect("unscoped wall mark stays within its render budget");
+        rw.set_wall_model(
+            &world,
+            0,
+            0,
+            0,
+            Some(SceneModel::Model(marked.into())),
+            None,
+        )
+        .expect("unscoped wall mark stays within its render budget");
 
         // A dynamic sprite steps onto the tile (the player/NPC movement path).
         let index = world.add_dynamic(0, 64, 0, 64, 0, 0, 0, false);

@@ -526,7 +526,7 @@ impl LocType {
 
         if self.hillskew {
             let ground_y = (height_sw + height_se + height_ne + height_nw) / 4;
-            let m: &mut Model = &mut **Arc::make_mut(&mut modified);
+            let m = Arc::make_mut(&mut modified);
             let points = m.point_y.as_ref()?;
             let mut points = points.clone();
             let num_points = m.num_points as usize;

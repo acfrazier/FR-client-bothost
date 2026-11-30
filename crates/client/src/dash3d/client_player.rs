@@ -459,7 +459,7 @@ impl ClientPlayer {
                     self.x - self.loc_offset_x,
                     self.z - self.loc_offset_z,
                 );
-                self.loc_model = Some(Box::new(loc.into()));
+                self.loc_model = Some(Box::new(loc));
             }
         }
         model.use_aabb_mouse_check = true;
