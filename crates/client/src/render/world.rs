@@ -1218,11 +1218,13 @@ impl RenderWorld {
         if let Some(charge) = detached.charge.take() {
             self.merge_tile_model_charge(charge);
         }
-        if linked {
-            self.linked_models[index] = Some(tile);
+        let slot = if linked {
+            &mut self.linked_models[index]
         } else {
-            self.tile_models[index] = Some(tile);
-        }
+            &mut self.tile_models[index]
+        };
+        debug_assert!(slot.is_none());
+        *slot = Some(tile);
     }
 
     fn linked_slot(&mut self, index: usize) -> Result<&mut TileModels, RenderLimit> {

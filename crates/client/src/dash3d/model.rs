@@ -352,6 +352,11 @@ impl RenderModel {
         budget: &ByteBudget,
         bytes: usize,
     ) -> Result<(), RenderLimit> {
+        // Cache and sentinel models remain uncharged; only render-owned models may resize.
+        debug_assert!(
+            matches!(self, Self::Charged { .. }),
+            "render charge resizing requires a charged model"
+        );
         match self {
             Self::Charged { charge, .. } if charge.belongs_to(budget) => charge.resize(
                 Self::charged_bytes(bytes)
@@ -4290,6 +4295,64 @@ mod render_budget_tests {
         assert_eq!(merge_budget.live(), 0);
         assert_eq!(store().lock().unwrap().loaded, loaded_before);
         Model::reset_for_tests();
+    }
+    #[test]
+    fn shared_cache_promotion_charges_arc_without_redecoding_and_eviction_releases_it() {
+        let _guard = CACHE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        Model::reset_for_tests();
+        Model::unpack(0, Some(MODEL_BYTES));
+
+        let uncharged = Model::load_shared(0).unwrap();
+        assert!(matches!(uncharged.as_ref(), RenderModel::Uncharged(_)));
+        let uncharged_bytes = uncharged.retained_bytes();
+        let load_count = GeometryStore::instance()
+            .lock()
+            .unwrap()
+            .model_load_count(0);
+
+        let budget = ByteBudget::new(RenderResource::SharedModels, usize::MAX);
+        let promoted = Model::try_load_shared_for_render(0, &budget)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(promoted.as_ref(), RenderModel::Charged { .. }));
+        assert!(promoted.has_render_charge_for(&budget));
+        assert!(!std::sync::Arc::ptr_eq(&uncharged, &promoted));
+        assert_eq!(uncharged.retained_bytes(), uncharged_bytes);
+
+        let cached = Model::load_shared(0).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&cached, &promoted));
+        assert!(cached.has_render_charge_for(&budget));
+        drop(cached);
+        assert_eq!(
+            GeometryStore::instance()
+                .lock()
+                .unwrap()
+                .model_load_count(0),
+            load_count
+        );
+
+        let charged_bytes = Model::shared_bytes_for_model(&promoted).unwrap();
+        let index_bytes = budget
+            .live()
+            .checked_sub(charged_bytes)
+            .expect("shared model index is charged with the model");
+        assert!(index_bytes > 0);
+        assert_eq!(budget.live(), charged_bytes + index_bytes);
+
+        drop(promoted);
+        let mut store = GeometryStore::instance().lock().unwrap();
+        assert!(
+            crate::render::store::reserve_shared_bytes(&mut store, &budget, usize::MAX).is_err()
+        );
+        assert!(store.find_model(0).is_none());
+        assert_eq!(budget.live(), index_bytes);
+        drop(store);
+
+        assert!(matches!(uncharged.as_ref(), RenderModel::Uncharged(_)));
+        assert_eq!(uncharged.retained_bytes(), uncharged_bytes);
+        drop(uncharged);
+        Model::reset_for_tests();
+        assert_eq!(budget.live(), 0);
     }
 
     #[test]

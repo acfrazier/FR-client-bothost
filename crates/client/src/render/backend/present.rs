@@ -17,6 +17,9 @@ pub(super) mod diagnostics;
 static NEXT_PRESENT_TOKEN: AtomicUsize = AtomicUsize::new(1);
 static NEXT_CONSUMER_KEY: AtomicUsize = AtomicUsize::new(1);
 
+/// Default process-wide maximum number of retained-present resources.
+pub const RETAINED_PRESENT_CAP: usize = 50;
+
 /// Identity of one successfully submitted full-frame present.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct PresentToken(NonZeroU64);
@@ -67,7 +70,7 @@ impl RetainedPresentBudget {
     }
 
     fn try_acquire(&'static self) -> Result<RetainedPresentPermit, ReadbackError> {
-        let cap = self.cap.get().ok_or(ReadbackError::Limit)?.get();
+        let cap = self.cap().get();
         let mut live = self.live_resources.load(Ordering::Relaxed);
         loop {
             if live >= cap {
@@ -95,8 +98,11 @@ impl RetainedPresentBudget {
         }
     }
 
-    fn is_configured(&self) -> bool {
-        self.cap.get().is_some()
+    fn cap(&self) -> NonZeroUsize {
+        *self.cap.get_or_init(|| {
+            NonZeroUsize::new(RETAINED_PRESENT_CAP)
+                .expect("retained-present default cap is nonzero")
+        })
     }
 }
 
@@ -370,7 +376,7 @@ impl PresentGate {
     }
 
     pub(super) fn retained_present_enabled() -> bool {
-        RetainedPresentBudget::process().is_configured()
+        true
     }
 
     /// Run the final display and optional retained copy in one encoder and

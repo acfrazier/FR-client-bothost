@@ -267,7 +267,7 @@ impl TextureHandle {
 pub use capture::{CaptureGeometry, READBACK_MAX_STAGE_BYTES, RECORD_MAX_RAW_PIXELS};
 pub use present::{
     configure_retained_present_budget, ConsumerFrame, ConsumerRegistration, PresentToken,
-    ReadbackKind, RetainedPresentBudget,
+    ReadbackKind, RetainedPresentBudget, RETAINED_PRESENT_CAP,
 };
 pub use readback::{
     begin_window_readback, CompletedReadback, CompletedWindowReadback, PendingReadback,
