@@ -245,7 +245,7 @@ fn probe_mesh(
     let mut rw = RenderWorld::new();
     if let Some(model) = model {
         world.set_wall(0, 1, 2, 2000, 8, 0, 0, 0, 0, 0, 0, 0);
-        rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None)
+        rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model.into())), None)
             .expect("unscoped probe wall stays within its render budget");
     }
     rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
@@ -317,7 +317,7 @@ fn filter_probe_mesh(
             0,
             1,
             2,
-            Some(SceneModel::Model(filter_probe_model(texture))),
+            Some(SceneModel::Model(filter_probe_model(texture).into())),
             None,
         )
         .expect("unscoped filter probe wall stays within its render budget");
@@ -385,7 +385,7 @@ fn animated_frame(
             0,
             1,
             2,
-            Some(SceneModel::Model(animated_wall_model())),
+            Some(SceneModel::Model(animated_wall_model().into())),
             None,
         )
         .expect("unscoped animated wall stays within its render budget");
@@ -429,7 +429,7 @@ fn textured_wall_mesh(
         0,
         1,
         2,
-        Some(SceneModel::Model(textured_wall_model())),
+        Some(SceneModel::Model(textured_wall_model().into())),
         None,
     )
     .expect("unscoped textured wall stays within its render budget");
@@ -533,7 +533,7 @@ fn textured_type3_face_carries_tex_id_and_uv() {
     let mut model = textured_wall_model();
     // Both faces textured with a flat shade (renderType = 3 | 0<<2).
     model.face_render_type = Some(vec![3, 3]);
-    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None)
+    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model.into())), None)
         .expect("unscoped type-3 wall stays within its render budget");
     rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
         .unwrap();
@@ -596,7 +596,7 @@ fn wall_face_crossing_the_near_plane_still_emits() {
     model.face_colour_b = Some(vec![SHADE, SHADE]);
     model.face_colour_c = Some(vec![SHADE, SHADE]);
     model.calc_bounding_cylinder();
-    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None)
+    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model.into())), None)
         .expect("unscoped near-plane wall stays within its render budget");
     rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
         .unwrap();
@@ -662,7 +662,7 @@ fn gpu_gouraud_face_shades_like_the_colour_table() {
     let mut world = flat_world();
     world.set_wall(0, 1, 2, 2000, 8, 0, 0, 0, 0, 0, 0, 0);
     let mut rw = RenderWorld::new();
-    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None)
+    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model.into())), None)
         .expect("unscoped gouraud wall stays within its render budget");
     rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
         .unwrap();
@@ -789,7 +789,7 @@ fn gpu_textured_shade_scales_texel_brightness() {
         model.face_colour_a = Some(vec![shade, shade]);
         model.face_colour_b = Some(vec![shade, shade]);
         model.face_colour_c = Some(vec![shade, shade]);
-        rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None)
+        rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model.into())), None)
             .expect("unscoped shaded wall stays within its render budget");
         rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
             .unwrap();
@@ -846,7 +846,7 @@ fn gpu_render_clamps_out_of_range_tex_id() {
     let mut rw = RenderWorld::new();
     let mut model = textured_wall_model();
     model.face_colour = Some(vec![60, 60]); // both faces past the 50-texture range
-    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None)
+    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model.into())), None)
         .expect("unscoped clamped-id wall stays within its render budget");
     rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
         .unwrap();
@@ -908,7 +908,7 @@ fn gpu_lowmem_texture_samples_the_full_128px_layer() {
     let mut rw = RenderWorld::new();
     let mut model = textured_wall_model();
     model.face_colour = Some(vec![TEXTURE_QUAD, TEXTURE_QUAD]);
-    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None)
+    rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model.into())), None)
         .expect("unscoped quadrant wall stays within its render budget");
     rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
         .unwrap();
@@ -1393,7 +1393,7 @@ fn composite_lands_the_scene_in_the_full_frame() {
             0,
             1,
             2,
-            Some(SceneModel::Model(textured_wall_model())),
+            Some(SceneModel::Model(textured_wall_model().into())),
             None,
         )
         .expect("unscoped game-draw wall stays within its render budget");

@@ -8,13 +8,14 @@ pub use crate::dash3d::store::ModelStore;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use crate::dash3d::model::RenderModel;
 use crate::dash3d::Model;
 use crate::graphics::Pix32;
 use crate::render::budget::{BudgetCharge, ByteBudget, RenderLimit};
 
 struct TrackedModel {
     id: i32,
-    model: Weak<Model>,
+    model: Weak<RenderModel>,
 }
 
 struct RenderModelIndex {
@@ -80,7 +81,7 @@ pub(crate) fn prepare_render_model_slot(
     store: &mut ModelStore,
     budget: &ByteBudget,
     id: i32,
-    model: Option<&Arc<Model>>,
+    model: Option<&Arc<RenderModel>>,
 ) -> Result<(), RenderLimit> {
     let mut index = render_model_index()
         .lock()
@@ -160,7 +161,7 @@ pub(crate) fn prepare_render_model_slot(
 }
 
 /// Record/touch a model after its Arc has been published in ModelStore.
-pub(crate) fn track_render_model(id: i32, model: &Arc<Model>) {
+pub(crate) fn track_render_model(id: i32, model: &Arc<RenderModel>) {
     let mut index = render_model_index()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -225,7 +226,7 @@ fn evict_one_render_model(
 
 /// Whether this exact model Arc is owned by the process-wide ModelStore or
 /// retained in its live weak index. This query never initializes either.
-pub(crate) fn model_is_shared_process_owner(model: &Arc<Model>) -> bool {
+pub(crate) fn model_is_shared_process_owner(model: &Arc<RenderModel>) -> bool {
     let store = ModelStore::existing_instance().map(|store_mutex| {
         store_mutex
             .lock()
@@ -373,7 +374,7 @@ fn simulated_index_capacity_bytes<T>(entries: usize) -> Option<usize> {
     values.capacity().checked_mul(std::mem::size_of::<T>())
 }
 
-fn has_earlier_model_arc(store: &ModelStore, id: usize, model: &Arc<Model>) -> bool {
+fn has_earlier_model_arc(store: &ModelStore, id: usize, model: &Arc<RenderModel>) -> bool {
     let mut duplicate = false;
     store.for_each_model_node(|prior_id, prior, sentinel| {
         if !sentinel && prior_id < id && Arc::ptr_eq(prior, model) {
@@ -1103,7 +1104,7 @@ mod tests {
         // rebuilds an unlit model) is observable through the wall accessor.
         let mut marked = Model::load(100).expect("model 100 decodes");
         marked.face_colour_a = Some(vec![12345]);
-        rw.set_wall_model(&world, 0, 0, 0, Some(SceneModel::Model(marked)), None)
+        rw.set_wall_model(&world, 0, 0, 0, Some(SceneModel::Model(marked.into())), None)
             .expect("unscoped wall mark stays within its render budget");
 
         // A dynamic sprite steps onto the tile (the player/NPC movement path).
@@ -1224,13 +1225,13 @@ mod tests {
             crate::render::budget::RenderResource::SharedModels,
             1024 * 1024,
         );
-        let unrelated_model = Arc::new(Model::default());
+        let unrelated_model = Arc::new(RenderModel::default());
         assert!(!model_is_shared_process_owner(&unrelated_model));
         drop(unrelated_model);
         let shared_model = {
             let mut shared = store();
             prepare_render_model_slot(&mut shared, &budget, 42, None).expect("weak registry slot");
-            let model = shared.publish_model(42, model);
+            let model = shared.publish_model(42, model.into());
             track_render_model(42, &model);
             model
         };

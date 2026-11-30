@@ -11352,7 +11352,7 @@ impl Client {
                             if let Some(player) = player {
                                 player.loc_start_cycle = t1 + self.loop_cycle;
                                 player.loc_stop_cycle = t2 + self.loop_cycle;
-                                player.loc_model = Some(Box::new(model));
+                                player.loc_model = Some(Box::new(model.into()));
 
                                 player.loc_offset_x = x * 128 + width * 64;
                                 player.loc_offset_z = z * 128 + length * 64;

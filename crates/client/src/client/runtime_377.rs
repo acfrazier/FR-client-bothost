@@ -543,7 +543,7 @@ impl Client {
                             .expect("merge target was resolved before building its model");
                             player.loc_start_cycle = self.loop_cycle.wrapping_add(*start_cycle);
                             player.loc_stop_cycle = self.loop_cycle.wrapping_add(*end_cycle);
-                            player.loc_model = Some(Box::new(model));
+                            player.loc_model = Some(Box::new(model.into()));
                             player.loc_offset_x = offset_x;
                             player.loc_offset_z = offset_z;
                             player.loc_offset_y = offset_y;
@@ -4125,7 +4125,7 @@ mod tests {
 
     fn assert_legacy_wall_animation(revision: ClientRevision) {
         let mut client = legacy_wall_animation_client(revision);
-        let static_model2 = std::sync::Arc::new(crate::dash3d::Model::default());
+        let static_model2 = std::sync::Arc::new(crate::dash3d::model::RenderModel::default());
         let mut renderer = crate::render::RenderWorld::new();
         renderer
             .set_wall_model(

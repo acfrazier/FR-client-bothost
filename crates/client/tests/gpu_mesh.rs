@@ -109,7 +109,7 @@ fn scene_mesh_builds_ground_and_wall_triangles() {
         0,
         1,
         2,
-        Some(SceneModel::Model(south_wall_model())),
+        Some(SceneModel::Model(south_wall_model().into())),
         None,
     )
     .expect("unscoped scene wall stays within its render budget");
@@ -200,7 +200,7 @@ fn textured_face_with_out_of_range_tex_id_still_emits() {
         0,
         1,
         2,
-        Some(SceneModel::Model(out_of_range_texture_wall_model())),
+        Some(SceneModel::Model(out_of_range_texture_wall_model().into())),
         None,
     )
     .expect("unscoped textured wall stays within its render budget");
@@ -717,7 +717,7 @@ fn gpu_loc_pick_is_per_face_not_aabb() {
         0,
         1,
         2,
-        Some(SceneModel::Model(angled_door_model())),
+        Some(SceneModel::Model(angled_door_model().into())),
         None,
     )
     .expect("unscoped door wall stays within its render budget");
@@ -817,7 +817,7 @@ fn nav_debug_paint_does_not_enable_aabb_loc_pick() {
         0,
         1,
         2,
-        Some(SceneModel::Model(angled_door_model())),
+        Some(SceneModel::Model(angled_door_model().into())),
         None,
     )
     .expect("unscoped hull door wall stays within its render budget");
@@ -920,7 +920,7 @@ fn loc_model_at_resolves_grounded_scenery_loc() {
     rw.set_sprite_model(
         &world,
         sprite_index,
-        Some(SceneModel::Model(angled_door_model())),
+        Some(SceneModel::Model(angled_door_model().into())),
     )
     .expect("unscoped hull scenery sprite stays within its render budget");
 

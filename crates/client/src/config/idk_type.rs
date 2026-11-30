@@ -1,5 +1,6 @@
 // Port of `~/experiments/Server/webclient/src/config/IdkType.ts` plus the
 // model methods (Task 15; they consume the `dash3d` `Model` loader).
+use crate::dash3d::model::RenderModel;
 use crate::dash3d::Model;
 use crate::render::budget::{ByteBudget, RenderLimit};
 
@@ -128,7 +129,7 @@ impl IdkType {
     pub fn try_get_model_no_check_for_render(
         &self,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         let Some(ids) = self.model.as_deref() else {
             return Ok(None);
         };
@@ -152,7 +153,7 @@ impl IdkType {
     pub fn try_get_head_no_check_for_render(
         &self,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         let mut ids = [0i32; 5];
         let mut count = 0;
         for &id in &self.head {

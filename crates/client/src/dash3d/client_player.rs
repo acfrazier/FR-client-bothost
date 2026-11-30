@@ -7,6 +7,7 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::config::Cache;
 use crate::dash3d::client_entity::ClientEntity;
+use crate::dash3d::model::RenderModel;
 use crate::dash3d::{AnimFrame, Model};
 use crate::datastruct::LruCache;
 use crate::io::Packet;
@@ -17,8 +18,8 @@ use crate::util::JString;
 // by every client (the TS `ClientPlayer.modelCache` static). Cache
 // bookkeeping, not per-client draw state; eviction is LRU so clients only
 // contend on the lock.
-fn model_cache() -> &'static Mutex<LruCache<Model>> {
-    static CACHE: OnceLock<Mutex<LruCache<Model>>> = OnceLock::new();
+fn model_cache() -> &'static Mutex<LruCache<RenderModel>> {
+    static CACHE: OnceLock<Mutex<LruCache<RenderModel>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(LruCache::new(200)))
 }
 
@@ -35,7 +36,7 @@ pub fn render_test_layout() -> Option<RenderTestPlayerLayout> {
     Some(RenderTestPlayerLayout {
         model_cache: crate::config::render_test_cache_layout::<Model>(200)?,
         appearance_slots: std::mem::size_of::<[u16; 12]>() / std::mem::size_of::<u16>(),
-        loc_model_box_bytes: std::mem::size_of::<Option<Box<Model>>>(),
+        loc_model_box_bytes: std::mem::size_of::<Option<Box<RenderModel>>>(),
     })
 }
 
@@ -99,7 +100,7 @@ pub struct ClientPlayer {
     pub loc_offset_x: i32,
     pub loc_offset_y: i32,
     pub loc_offset_z: i32,
-    pub loc_model: Option<Box<Model>>,
+    pub loc_model: Option<Box<RenderModel>>,
     pub min_tile_x: i32,
     pub min_tile_z: i32,
     pub max_tile_x: i32,
@@ -318,8 +319,8 @@ impl ClientPlayer {
             }
 
             if loop_cycle >= self.loc_start_cycle && loop_cycle < self.loc_stop_cycle {
-                if let Some(loc) = self.loc_model.clone() {
-                    let mut loc = *loc;
+                if let Some(loc) = self.loc_model.as_deref() {
+                    let mut loc = loc.as_ref().clone();
                     loc.translate(
                         self.loc_offset_y - self.y,
                         self.loc_offset_x - self.x,
@@ -355,7 +356,7 @@ impl ClientPlayer {
                         self.x - self.loc_offset_x,
                         self.z - self.loc_offset_z,
                     );
-                    self.loc_model = Some(Box::new(loc));
+                    self.loc_model = Some(Box::new(loc.into()));
                 }
             }
         }
@@ -370,7 +371,7 @@ impl ClientPlayer {
         cache: &Cache,
         loop_cycle: i32,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         if !self.ready {
             return Ok(None);
         }
@@ -458,7 +459,7 @@ impl ClientPlayer {
                     self.x - self.loc_offset_x,
                     self.z - self.loc_offset_z,
                 );
-                self.loc_model = Some(Box::new(loc));
+                self.loc_model = Some(Box::new(loc.into()));
             }
         }
         model.use_aabb_mouse_check = true;
@@ -469,7 +470,7 @@ impl ClientPlayer {
         &mut self,
         cache: &Cache,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         if let Some(npc_id) = self.transmog {
             let mut transform_id = -1;
             if self.primary_anim >= 0 && self.primary_anim_delay == 0 {
@@ -562,7 +563,7 @@ impl ClientPlayer {
         }
 
         if model.is_none() {
-            let mut models: [Option<Model>; 12] = std::array::from_fn(|_| None);
+            let mut models: [Option<RenderModel>; 12] = std::array::from_fn(|_| None);
             let mut model_count = 0usize;
             for part in 0..12 {
                 let mut value = self.appearance[part] as i32;
@@ -621,7 +622,7 @@ impl ClientPlayer {
             return Ok(Some(model));
         }
 
-        let mut tmp = Model::temp_model();
+        let mut tmp = Model::try_temp_model_for_render(budget)?;
         tmp.try_set_for_render(
             &model,
             AnimFrame::animate_transparencies(primary_transform_id)
@@ -694,7 +695,7 @@ impl ClientPlayer {
 
         let mut model = {
             let mut model_cache = model_cache().lock().unwrap();
-            model_cache.find(hash).map(|m| m.clone())
+            model_cache.find(hash).map(|m| m.as_ref().clone())
         };
 
         if model.is_none() {
@@ -729,7 +730,9 @@ impl ClientPlayer {
             if needs_model {
                 if self.model_cache_key != -1 {
                     let mut model_cache = model_cache().lock().unwrap();
-                    model = model_cache.find(self.model_cache_key).map(|m| m.clone());
+                    model = model_cache
+                        .find(self.model_cache_key)
+                        .map(|m| m.as_ref().clone());
                 }
 
                 if model.is_none() {
@@ -789,7 +792,7 @@ impl ClientPlayer {
             combined.calculate_normals(64, 850, -30, -50, -30, true);
             {
                 let mut model_cache = model_cache().lock().unwrap();
-                model_cache.put(combined.clone(), hash);
+                model_cache.put(combined.clone().into(), hash);
             }
             self.model_cache_key = hash;
             model = Some(combined);
@@ -897,7 +900,7 @@ impl ClientPlayer {
         &self,
         cache: &Cache,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         if !self.ready {
             return Ok(None);
         }
@@ -919,7 +922,7 @@ impl ClientPlayer {
             return Ok(None);
         }
 
-        let mut models: [Option<Model>; 12] = std::array::from_fn(|_| None);
+        let mut models: [Option<RenderModel>; 12] = std::array::from_fn(|_| None);
         let mut model_count = 0usize;
         for part in 0..12 {
             let value = self.appearance[part] as i32;

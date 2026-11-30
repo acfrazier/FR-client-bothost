@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::config::Cache;
 use crate::dash3d::loc_angle::LocAngle;
+use crate::dash3d::model::RenderModel;
 use crate::dash3d::LocShape;
 use crate::dash3d::{AnimFrame, Model};
 use crate::datastruct::{LinkableTrait, Links, LruCache};
@@ -15,7 +16,7 @@ use crate::render::budget::{ByteBudget, RenderLimit};
 /// LRU payload: the loc transform cache stores an `Arc` so two heads share
 /// the same decoded geometry instead of cloning `Model` on every `find`.
 struct CachedLoc {
-    model: Arc<Model>,
+    model: Arc<RenderModel>,
     links: Links,
 }
 
@@ -28,7 +29,7 @@ impl LinkableTrait for CachedLoc {
     }
     fn sentinel() -> Self {
         CachedLoc {
-            model: Arc::new(Model::default()),
+            model: Arc::new(RenderModel::default()),
             links: Links::new(0),
         }
     }
@@ -499,7 +500,7 @@ impl LocType {
             height_nw,
             transform_id,
         )
-        .map(|shared| (*shared).clone())
+        .map(|shared| shared.as_ref().as_ref().clone())
     }
 
     /// Shared form of `get_model`: hill-skew/sharelight still copy, but a
@@ -515,20 +516,17 @@ impl LocType {
         height_ne: i32,
         height_nw: i32,
         transform_id: i32,
-    ) -> Option<Arc<Model>> {
+    ) -> Option<Arc<RenderModel>> {
         let mut modified = self.build_model(shape, angle, transform_id)?;
 
         if self.hillskew || self.sharelight {
-            modified = Arc::new(Model::hill_skew_copy(
-                &modified,
-                self.hillskew,
-                self.sharelight,
-            ));
+            modified =
+                Arc::new(Model::hill_skew_copy(&modified, self.hillskew, self.sharelight).into());
         }
 
         if self.hillskew {
             let ground_y = (height_sw + height_se + height_ne + height_nw) / 4;
-            let m = Arc::make_mut(&mut modified);
+            let m: &mut Model = &mut **Arc::make_mut(&mut modified);
             let points = m.point_y.as_ref()?;
             let mut points = points.clone();
             let num_points = m.num_points as usize;
@@ -561,7 +559,7 @@ impl LocType {
         height_nw: i32,
         transform_id: i32,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         let Some(model_ids) = self.model.as_deref() else {
             return Ok(None);
         };
@@ -651,6 +649,7 @@ impl LocType {
             model = Model::try_hill_skew_copy(&model, self.hillskew, self.sharelight, budget)?;
         }
         if self.hillskew {
+            let model: &mut Model = &mut model;
             let ground_y = (height_sw + height_se + height_ne + height_nw) / 4;
             let num_points = model.num_points as usize;
             let x = model
@@ -688,7 +687,7 @@ impl LocType {
         height_nw: i32,
         transform_id: i32,
         budget: &ByteBudget,
-    ) -> Result<Option<Arc<Model>>, RenderLimit> {
+    ) -> Result<Option<Arc<RenderModel>>, RenderLimit> {
         let Some(model) = self.try_get_model_for_render(
             cache,
             shape,
@@ -709,7 +708,7 @@ impl LocType {
     /// `buildModel(shape, angle, transformId)` from client-ts. `typecode`
     /// (the `mc2` key) is computed once up front; the TS computes it in each
     /// branch with the same result.
-    fn build_model(&self, shape: i32, angle: i32, transform_id: i32) -> Option<Arc<Model>> {
+    fn build_model(&self, shape: i32, angle: i32, transform_id: i32) -> Option<Arc<RenderModel>> {
         let typecode = if let Some(shapes) = &self.shape {
             let mut index = 0i64;
             for (i, &s) in shapes.iter().enumerate() {
@@ -726,7 +725,7 @@ impl LocType {
             (((transform_id as i64) + 1) << 32) + ((self.id as i64) << 6) + angle as i64
         };
 
-        let mut model: Option<Arc<Model>> = None;
+        let mut model: Option<Arc<RenderModel>> = None;
 
         if self.shape.is_none() {
             if shape != LocShape::CENTREPIECE_STRAIGHT {
@@ -759,7 +758,7 @@ impl LocType {
                         if flip {
                             m.mirror();
                         }
-                        let arc = Arc::new(m);
+                        let arc = Arc::new(m.into());
                         cache.put(
                             CachedLoc {
                                 model: Arc::clone(&arc),
@@ -772,14 +771,14 @@ impl LocType {
                 };
 
                 if model_count > 1 {
-                    temp.push(Some((*loaded).clone()));
+                    temp.push(Some(loaded.as_ref().as_ref().clone()));
                 } else {
                     model = Some(loaded);
                 }
             }
 
             if model_count > 1 {
-                model = Some(Arc::new(Model::combine_for_anim(&temp, model_count)));
+                model = Some(Arc::new(Model::combine_for_anim(&temp, model_count).into()));
             }
         } else {
             let mut index = -1;
@@ -825,7 +824,7 @@ impl LocType {
                     if flip {
                         m.mirror();
                     }
-                    let arc = Arc::new(m);
+                    let arc = Arc::new(m.into());
                     cache.put(
                         CachedLoc {
                             model: Arc::clone(&arc),
@@ -888,7 +887,7 @@ impl LocType {
             modified.obj_raise = modified.min_y;
         }
 
-        let arc = Arc::new(modified);
+        let arc = Arc::new(modified.into());
         mc2().lock().unwrap().put(
             CachedLoc {
                 model: Arc::clone(&arc),

@@ -2,6 +2,7 @@
 // `Client.loopCycle` moves in as parameters; `SpotType.list[id]` is looked up
 // through the `Cache`.
 use crate::config::Cache;
+use crate::dash3d::model::RenderModel;
 use crate::dash3d::{AnimFrame, Model};
 use crate::datastruct::linkable::{LinkableTrait, Links};
 use crate::render::budget::{ByteBudget, RenderLimit};
@@ -205,7 +206,7 @@ impl ClientProj {
         &mut self,
         cache: &Cache,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         let spot = cache.spot(self.spotanim as usize);
         let Some(spot_model) = spot.try_get_temp_model2_for_render(budget)? else {
             return Ok(None);

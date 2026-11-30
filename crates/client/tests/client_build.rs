@@ -877,8 +877,15 @@ fn finish_build_hooks_share_light() {
     model.calc_bounding_cylinder();
     model.calculate_normals(64, 768, -50, -10, -50, false);
     let mut rw = RenderWorld::new();
-    rw.set_wall_model(&c.world, 0, 2, 2, Some(SceneModel::Model(model)), None)
-        .unwrap();
+    rw.set_wall_model(
+        &c.world,
+        0,
+        2,
+        2,
+        Some(SceneModel::Model(model.into())),
+        None,
+    )
+    .unwrap();
     rw.share_light(&mut c.world, 64, 768, -50, -10, -50)
         .unwrap();
 

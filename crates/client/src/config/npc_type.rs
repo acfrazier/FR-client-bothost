@@ -5,6 +5,7 @@
 use std::sync::{Mutex, OnceLock};
 
 use crate::config::Cache;
+use crate::dash3d::model::RenderModel;
 use crate::dash3d::{AnimFrame, Model};
 use crate::datastruct::LruCache;
 use crate::io::{JagFile, Packet};
@@ -13,8 +14,8 @@ use crate::render::budget::{ByteBudget, RenderLimit};
 // Process-wide by design: an LRU of decoded, immutable models shared by
 // every client (the TS `modelCache` static). Cache bookkeeping, not
 // per-client draw state; eviction is LRU so clients only contend on the lock.
-fn model_cache() -> &'static Mutex<LruCache<Model>> {
-    static CACHE: OnceLock<Mutex<LruCache<Model>>> = OnceLock::new();
+fn model_cache() -> &'static Mutex<LruCache<RenderModel>> {
+    static CACHE: OnceLock<Mutex<LruCache<RenderModel>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(LruCache::new(30)))
 }
 
@@ -191,7 +192,7 @@ impl NpcType {
     ) -> Option<Model> {
         let base = {
             let mut model_cache = model_cache().lock().unwrap();
-            model_cache.find(self.id as i64).map(|m| m.clone())
+            model_cache.find(self.id as i64).map(|m| m.as_ref().clone())
         };
 
         let base = match base {
@@ -231,7 +232,7 @@ impl NpcType {
                     model_cache()
                         .lock()
                         .unwrap()
-                        .put(model.clone(), self.id as i64);
+                        .put(model.clone().into(), self.id as i64);
                 }
                 model
             }
@@ -273,7 +274,7 @@ impl NpcType {
         secondary_transform_id: i32,
         seq_mask: Option<&[i32]>,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         let base = {
             let mut model_cache = model_cache().lock().unwrap();
             model_cache
@@ -322,7 +323,7 @@ impl NpcType {
             return Ok(None);
         };
 
-        let mut tmp = Model::temp_model();
+        let mut tmp = Model::try_temp_model_for_render(budget)?;
         tmp.try_set_for_render(
             &base,
             AnimFrame::animate_transparencies(primary_transform_id)
@@ -349,7 +350,7 @@ impl NpcType {
     pub fn try_get_head_for_render(
         &self,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         let Some(heads) = self.head.as_deref() else {
             return Ok(None);
         };

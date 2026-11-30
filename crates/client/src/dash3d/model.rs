@@ -154,7 +154,6 @@ pub struct Model {
     pub radius: i32,
     pub max_depth: i32,
     pub min_depth: i32,
-    render_charge: OnceLock<Mutex<BudgetCharge>>,
 }
 
 impl Default for Model {
@@ -198,7 +197,6 @@ impl Default for Model {
             radius: 0,
             max_depth: 0,
             min_depth: 0,
-            render_charge: OnceLock::new(),
         }
     }
 }
@@ -244,8 +242,188 @@ impl Clone for Model {
             radius: self.radius,
             max_depth: self.max_depth,
             min_depth: self.min_depth,
-            render_charge: OnceLock::new(),
         }
+    }
+}
+
+/// A model container that allocates budget metadata only for charged geometry.
+/// The uncharged variant keeps the legacy inline layout in caches and scenes.
+#[allow(clippy::large_enum_variant)]
+pub enum RenderModel {
+    Uncharged(Model),
+    Charged {
+        model: Box<Model>,
+        charge: BudgetCharge,
+    },
+}
+
+const _: [(); std::mem::size_of::<Model>()] = [(); std::mem::size_of::<RenderModel>()];
+
+impl From<Model> for RenderModel {
+    fn from(model: Model) -> Self {
+        Self::Uncharged(model)
+    }
+}
+
+impl Default for RenderModel {
+    fn default() -> Self {
+        Model::default().into()
+    }
+}
+
+impl Clone for RenderModel {
+    fn clone(&self) -> Self {
+        self.as_ref().clone().into()
+    }
+}
+
+impl AsRef<Model> for Model {
+    fn as_ref(&self) -> &Model {
+        self
+    }
+}
+
+impl AsRef<Model> for RenderModel {
+    fn as_ref(&self) -> &Model {
+        match self {
+            Self::Uncharged(model) => model,
+            Self::Charged { model, .. } => model,
+        }
+    }
+}
+
+impl std::ops::Deref for RenderModel {
+    type Target = Model;
+
+    fn deref(&self) -> &Model {
+        self.as_ref()
+    }
+}
+
+impl std::ops::DerefMut for RenderModel {
+    fn deref_mut(&mut self) -> &mut Model {
+        match self {
+            Self::Uncharged(model) => model,
+            Self::Charged { model, .. } => model,
+        }
+    }
+}
+
+impl LinkableTrait for RenderModel {
+    fn links(&self) -> &Links {
+        &self.links
+    }
+
+    fn links_mut(&mut self) -> &mut Links {
+        &mut self.links
+    }
+
+    fn sentinel() -> Self {
+        Self::default()
+    }
+}
+
+impl RenderModel {
+    fn charged(model: Model, charge: BudgetCharge) -> Self {
+        Self::Charged {
+            model: Box::new(model),
+            charge,
+        }
+    }
+
+    fn charged_bytes(bytes: usize) -> Option<usize> {
+        bytes.checked_add(std::mem::size_of::<Model>())
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        let bytes = self.as_ref().retained_bytes();
+        match self {
+            Self::Uncharged(_) => bytes,
+            Self::Charged { .. } => Self::charged_bytes(bytes).unwrap_or(usize::MAX),
+        }
+    }
+
+    pub(crate) fn has_render_charge_for(&self, budget: &ByteBudget) -> bool {
+        matches!(self, Self::Charged { charge, .. } if charge.belongs_to(budget))
+    }
+
+    fn resize_render_charge(
+        &mut self,
+        budget: &ByteBudget,
+        bytes: usize,
+    ) -> Result<(), RenderLimit> {
+        match self {
+            Self::Charged { charge, .. } if charge.belongs_to(budget) => charge.resize(
+                Self::charged_bytes(bytes)
+                    .ok_or_else(|| Model::render_error_for_overflow(budget))?,
+            ),
+            _ => Err(Model::render_error_for_overflow(budget)),
+        }
+    }
+
+    pub fn try_into_arc_for_render(
+        mut self,
+        budget: &ByteBudget,
+    ) -> Result<Arc<Self>, RenderLimit> {
+        let bytes = self
+            .as_ref()
+            .retained_bytes()
+            .checked_add(2 * std::mem::size_of::<usize>())
+            .ok_or_else(|| Model::render_error_for_overflow(budget))?;
+        self.resize_render_charge(budget, bytes)?;
+        Ok(Arc::new(self))
+    }
+
+    pub fn try_set_for_render(
+        &mut self,
+        src: &Model,
+        share_alpha: bool,
+        budget: &ByteBudget,
+    ) -> Result<(), RenderLimit> {
+        let new_bytes = Model::checked_set_bytes(src)
+            .ok_or_else(|| Model::render_error_for_overflow(budget))?;
+        let old_payload = self.as_ref().retained_bytes() - std::mem::size_of::<Model>();
+        let peak = new_bytes
+            .checked_add(old_payload)
+            .ok_or_else(|| Model::render_error_for_overflow(budget))?;
+        self.resize_render_charge(budget, peak)?;
+        self.set(src, share_alpha);
+        self.resize_render_charge(budget, self.as_ref().retained_bytes())
+    }
+
+    pub fn try_prepare_anim_for_render(&mut self, budget: &ByteBudget) -> Result<(), RenderLimit> {
+        let vertex_bytes = Model::checked_label_table_bytes(self.vertex_label.as_ref())
+            .ok_or_else(|| Model::render_error_for_overflow(budget))?;
+        let face_bytes = Model::checked_label_table_bytes(self.face_label.as_ref())
+            .ok_or_else(|| Model::render_error_for_overflow(budget))?;
+        let peak = self
+            .as_ref()
+            .retained_bytes()
+            .checked_add(vertex_bytes)
+            .and_then(|bytes| bytes.checked_add(face_bytes))
+            .ok_or_else(|| Model::render_error_for_overflow(budget))?;
+        self.resize_render_charge(budget, peak)?;
+        self.prepare_anim();
+        self.resize_render_charge(budget, self.as_ref().retained_bytes())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_calculate_normals_for_render(
+        &mut self,
+        ambient: i32,
+        contrast: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        do_not_share_light: bool,
+        budget: &ByteBudget,
+    ) -> Result<(), RenderLimit> {
+        let peak = self
+            .checked_calculate_normals_peak_bytes(do_not_share_light)
+            .ok_or_else(|| Model::render_error_for_overflow(budget))?;
+        self.resize_render_charge(budget, peak)?;
+        self.calculate_normals(ambient, contrast, x, y, z, do_not_share_light);
+        self.resize_render_charge(budget, self.as_ref().retained_bytes())
     }
 }
 
@@ -346,8 +524,8 @@ impl Model {
         model_bytes.checked_add(2usize.checked_mul(std::mem::size_of::<usize>())?)
     }
 
-    pub(crate) fn shared_bytes_for_model(model: &Self) -> Option<usize> {
-        Self::shared_allocation_bytes(model.checked_retained_bytes(true)?)
+    pub(crate) fn shared_bytes_for_model(model: &RenderModel) -> Option<usize> {
+        Self::shared_allocation_bytes(model.retained_bytes())
     }
 
     fn checked_decoded_bytes(meta: &ModelMeta) -> Option<usize> {
@@ -380,57 +558,29 @@ impl Model {
         RenderLimit::new(budget.resource(), usize::MAX, budget.maximum())
     }
 
-    fn set_render_charge(&self, charge: BudgetCharge) -> Result<(), BudgetCharge> {
-        self.render_charge
-            .set(Mutex::new(charge))
-            .map_err(|charge| {
-                charge
-                    .into_inner()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-            })
-    }
-
-    pub(crate) fn has_render_charge_for(&self, budget: &ByteBudget) -> bool {
-        self.render_charge.get().is_some_and(|charge| {
-            charge
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .belongs_to(budget)
-        })
-    }
-
-    fn has_render_charge(&self) -> bool {
-        self.render_charge.get().is_some()
-    }
-
-    fn resize_render_charge(&self, budget: &ByteBudget, bytes: usize) -> Result<(), RenderLimit> {
-        if let Some(charge) = self.render_charge.get() {
-            let mut charge = charge
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !charge.belongs_to(budget) {
-                return Err(Self::render_error_for_overflow(budget));
-            }
-            charge.resize(bytes)
-        } else {
-            self.set_render_charge(budget.reserve(bytes)?)
-                .unwrap_or_else(|_| panic!("fresh model already had a render charge"));
-            Ok(())
-        }
+    fn reserve_render_model(
+        budget: &ByteBudget,
+        bytes: usize,
+    ) -> Result<BudgetCharge, RenderLimit> {
+        budget.reserve(
+            RenderModel::charged_bytes(bytes)
+                .ok_or_else(|| Self::render_error_for_overflow(budget))?,
+        )
     }
 
     /// Clone this complete model only after its nested payload has been
     /// admitted. The clone owns an independent charge.
-    pub fn try_clone_for_render(&self, budget: &ByteBudget) -> Result<Model, RenderLimit> {
+    pub fn try_clone_for_render(&self, budget: &ByteBudget) -> Result<RenderModel, RenderLimit> {
         let bytes = self
             .checked_retained_bytes(false)
             .ok_or_else(|| Self::render_error_for_overflow(budget))?;
-        let charge = budget.reserve(bytes)?;
-        let cloned = self.clone();
-        cloned
-            .set_render_charge(charge)
-            .unwrap_or_else(|_| panic!("fresh render clone already had a charge"));
-        Ok(cloned)
+        let charge = Self::reserve_render_model(budget, bytes)?;
+        Ok(RenderModel::charged(self.clone(), charge))
+    }
+
+    pub fn try_temp_model_for_render(budget: &ByteBudget) -> Result<RenderModel, RenderLimit> {
+        let charge = Self::reserve_render_model(budget, std::mem::size_of::<Self>())?;
+        Ok(RenderModel::charged(Self::temp_model(), charge))
     }
     fn add_default_vec_bytes<T>(
         bytes: &mut usize,
@@ -474,15 +624,12 @@ impl Model {
         share_alpha: bool,
         share_vertices: bool,
         budget: &ByteBudget,
-    ) -> Result<Model, RenderLimit> {
+    ) -> Result<RenderModel, RenderLimit> {
         let bytes = Self::checked_copy_for_anim_bytes(src)
             .ok_or_else(|| Self::render_error_for_overflow(budget))?;
-        let charge = budget.reserve(bytes)?;
+        let charge = Self::reserve_render_model(budget, bytes)?;
         let copied = Self::copy_for_anim(src, share_colours, share_alpha, share_vertices);
-        copied
-            .set_render_charge(charge)
-            .unwrap_or_else(|_| panic!("fresh animation copy already had a charge"));
-        Ok(copied)
+        Ok(RenderModel::charged(copied, charge))
     }
 
     fn checked_hill_skew_copy_bytes(
@@ -541,15 +688,12 @@ impl Model {
         copy_vertex_y: bool,
         copy_faces: bool,
         budget: &ByteBudget,
-    ) -> Result<Model, RenderLimit> {
+    ) -> Result<RenderModel, RenderLimit> {
         let bytes = Self::checked_hill_skew_copy_bytes(src, copy_vertex_y, copy_faces)
             .ok_or_else(|| Self::render_error_for_overflow(budget))?;
-        let charge = budget.reserve(bytes)?;
+        let charge = Self::reserve_render_model(budget, bytes)?;
         let copied = Self::hill_skew_copy(src, copy_vertex_y, copy_faces);
-        copied
-            .set_render_charge(charge)
-            .unwrap_or_else(|_| panic!("fresh hill-skew copy already had a charge"));
-        Ok(copied)
+        Ok(RenderModel::charged(copied, charge))
     }
 
     fn checked_set_bytes(src: &Self) -> Option<usize> {
@@ -583,42 +727,13 @@ impl Model {
         Some(bytes)
     }
 
-    /// Set a fresh temporary model after charging its copied geometry and
-    /// nested animation labels before allocation.
-    pub fn try_set_for_render(
-        &mut self,
-        src: &Model,
-        share_alpha: bool,
-        budget: &ByteBudget,
-    ) -> Result<(), RenderLimit> {
-        let new_bytes =
-            Self::checked_set_bytes(src).ok_or_else(|| Self::render_error_for_overflow(budget))?;
-        let model_size = std::mem::size_of::<Self>();
-        let old_bytes = self
-            .checked_retained_bytes(true)
-            .ok_or_else(|| Self::render_error_for_overflow(budget))?;
-        let old_payload = old_bytes
-            .checked_sub(model_size)
-            .ok_or_else(|| Self::render_error_for_overflow(budget))?;
-        let new_payload = new_bytes
-            .checked_sub(model_size)
-            .ok_or_else(|| Self::render_error_for_overflow(budget))?;
-        let peak = model_size
-            .checked_add(old_payload)
-            .and_then(|bytes| bytes.checked_add(new_payload))
-            .ok_or_else(|| Self::render_error_for_overflow(budget))?;
-        self.resize_render_charge(budget, peak)?;
-        self.set(src, share_alpha);
-        self.resize_render_charge(budget, self.retained_bytes())
-    }
-
     /// Load a shared decoded model under a byte ceiling. Decoding is charged
     /// from metadata before any geometry allocation; only store-only entries
     /// are eligible for LRU eviction.
     pub fn try_load_shared_for_render(
         id: i32,
         budget: &ByteBudget,
-    ) -> Result<Option<Arc<Model>>, RenderLimit> {
+    ) -> Result<Option<Arc<RenderModel>>, RenderLimit> {
         let mut shared_store = GeometryStore::instance()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -633,18 +748,23 @@ impl Model {
                 crate::render::store::track_render_model(id, &model);
                 return Ok(Some(model));
             }
-            if model.has_render_charge() {
+            if matches!(model.as_ref(), RenderModel::Charged { .. }) {
                 return Err(Self::render_error_for_overflow(budget));
             }
-            let bytes = Self::shared_bytes_for_model(&model)
+            let bytes = model
+                .checked_retained_bytes(false)
+                .and_then(RenderModel::charged_bytes)
+                .and_then(Self::shared_allocation_bytes)
                 .ok_or_else(|| Self::render_error_for_overflow(budget))?;
             let charge =
                 crate::render::store::reserve_shared_bytes(&mut shared_store, budget, bytes)?;
-            model
-                .set_render_charge(charge)
-                .unwrap_or_else(|_| panic!("cached model charge raced while store is locked"));
-            crate::render::store::track_render_model(id, &model);
-            return Ok(Some(model));
+            let charged = Arc::new(RenderModel::charged(
+                model.as_ref().as_ref().clone(),
+                charge,
+            ));
+            shared_store.replace_model(id, charged.clone());
+            crate::render::store::track_render_model(id, &charged);
+            return Ok(Some(charged));
         }
 
         let estimated = {
@@ -656,6 +776,7 @@ impl Model {
                 return Ok(None);
             }
             Self::checked_decoded_bytes(meta)
+                .and_then(RenderModel::charged_bytes)
                 .ok_or_else(|| Self::render_error_for_overflow(budget))?
         };
         crate::render::store::prepare_render_model_slot(&mut shared_store, budget, id, None)?;
@@ -672,7 +793,10 @@ impl Model {
     /// Load an independently owned render model, charging both the process
     /// shared decode and this caller's clone. A scoped budget separates the
     /// two owners; an unscoped explicit call uses the supplied budget for both.
-    pub fn try_load_for_render(id: i32, budget: &ByteBudget) -> Result<Option<Model>, RenderLimit> {
+    pub fn try_load_for_render(
+        id: i32,
+        budget: &ByteBudget,
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         let shared_budget = RenderBudget::current_resource(RenderResource::SharedModels)
             .unwrap_or_else(|| budget.clone());
         let Some(shared) = Self::try_load_shared_for_render(id, &shared_budget)? else {
@@ -681,21 +805,7 @@ impl Model {
         Self::try_clone_for_render(&shared, budget).map(Some)
     }
 
-    /// Move a charged model into shared Arc ownership, including the Arc
-    /// allocation header in the same resource charge.
-    pub fn try_into_arc_for_render(self, budget: &ByteBudget) -> Result<Arc<Model>, RenderLimit> {
-        let arc_header = 2usize
-            .checked_mul(std::mem::size_of::<usize>())
-            .ok_or_else(|| Self::render_error_for_overflow(budget))?;
-        let bytes = self
-            .checked_retained_bytes(true)
-            .and_then(|bytes| bytes.checked_add(arc_header))
-            .ok_or_else(|| Self::render_error_for_overflow(budget))?;
-        self.resize_render_charge(budget, bytes)?;
-        Ok(Arc::new(self))
-    }
-
-    fn load_raw_with_charge(id: i32, charge: BudgetCharge) -> Option<Model> {
+    fn load_raw_with_charge(id: i32, charge: BudgetCharge) -> Option<RenderModel> {
         let mut state = store().lock().unwrap_or_else(|error| error.into_inner());
         let has_source = state
             .meta
@@ -708,15 +818,11 @@ impl Model {
         }
         state.loaded += 1;
         let meta = state.meta.get(id as usize)?.as_ref()?;
-        let model = Self::decode(meta);
-        model
-            .set_render_charge(charge)
-            .unwrap_or_else(|_| panic!("fresh decoded model already had a charge"));
-        Some(model)
+        Some(RenderModel::charged(Self::decode(meta), charge))
     }
 
-    fn checked_combine_for_anim_bytes(
-        models: &[Option<Model>],
+    fn checked_combine_for_anim_bytes<T: AsRef<Model>>(
+        models: &[Option<T>],
         count: usize,
     ) -> Option<(usize, i32, i32, i32)> {
         let mut points = 0usize;
@@ -728,6 +834,7 @@ impl Model {
         let mut copy_labels = false;
         let mut priority = -1;
         for model in models.iter().take(count).flatten() {
+            let model = model.as_ref();
             points = points.checked_add(usize::try_from(model.num_points).ok()?)?;
             faces = faces.checked_add(usize::try_from(model.num_faces).ok()?)?;
             textures = textures.checked_add(usize::try_from(model.num_t).ok()?)?;
@@ -766,21 +873,18 @@ impl Model {
     }
 
     /// Merge animation parts only after checking the full output geometry.
-    pub fn try_combine_for_anim(
-        models: &[Option<Model>],
+    pub fn try_combine_for_anim<T: AsRef<Model>>(
+        models: &[Option<T>],
         count: usize,
         budget: &ByteBudget,
-    ) -> Result<Model, RenderLimit> {
+    ) -> Result<RenderModel, RenderLimit> {
         let (bytes, _, _, _) = Self::checked_combine_for_anim_bytes(models, count)
             .ok_or_else(|| Self::render_error_for_overflow(budget))?;
-        let charge = budget.reserve(bytes)?;
+        let charge = Self::reserve_render_model(budget, bytes)?;
         let combined = Self::combine_for_anim(models, count);
-        combined
-            .set_render_charge(charge)
-            .unwrap_or_else(|_| panic!("fresh combined model already had a charge"));
-        Ok(combined)
+        Ok(RenderModel::charged(combined, charge))
     }
-    fn checked_combine_bytes(models: &[Model], count: usize) -> Option<usize> {
+    fn checked_combine_bytes<T: AsRef<Model>>(models: &[T], count: usize) -> Option<usize> {
         let mut points = 0usize;
         let mut faces = 0usize;
         let mut textures = 0usize;
@@ -790,6 +894,7 @@ impl Model {
         let mut copy_colour = false;
         let mut priority = -1;
         for model in models.iter().take(count) {
+            let model = model.as_ref();
             points = points.checked_add(usize::try_from(model.num_points).ok()?)?;
             faces = faces.checked_add(usize::try_from(model.num_faces).ok()?)?;
             textures = textures.checked_add(usize::try_from(model.num_t).ok()?)?;
@@ -821,19 +926,16 @@ impl Model {
     }
 
     /// Merge lit geometry only after admitting the full output allocation.
-    pub fn try_combine(
-        models: &[Model],
+    pub fn try_combine<T: AsRef<Model>>(
+        models: &[T],
         count: usize,
         budget: &ByteBudget,
-    ) -> Result<Model, RenderLimit> {
+    ) -> Result<RenderModel, RenderLimit> {
         let bytes = Self::checked_combine_bytes(models, count)
             .ok_or_else(|| Self::render_error_for_overflow(budget))?;
-        let charge = budget.reserve(bytes)?;
+        let charge = Self::reserve_render_model(budget, bytes)?;
         let combined = Self::combine(models, count);
-        combined
-            .set_render_charge(charge)
-            .unwrap_or_else(|_| panic!("fresh combined model already had a charge"));
-        Ok(combined)
+        Ok(RenderModel::charged(combined, charge))
     }
 
     /// `Model.init(total, provider)` from client-ts.
@@ -1022,20 +1124,20 @@ impl Model {
     /// runs once per model id while every caller's per-request transforms
     /// still apply to its own copy.
     pub fn load(id: i32) -> Option<Model> {
-        Self::load_shared(id).map(|shared| (*shared).clone())
+        Self::load_shared(id).map(|shared| shared.as_ref().as_ref().clone())
     }
 
-    /// The shared form of `load`: the store's `Arc<Model>` for `id`,
+    /// The shared form of `load`: the store's model container for `id`,
     /// decoding from the packed source on the first request only. Two
     /// renderers that resolve the same model id get the same `Arc` (the
     /// store's load-count stays 1).
-    pub fn load_shared(id: i32) -> Option<Arc<Model>> {
+    pub fn load_shared(id: i32) -> Option<Arc<RenderModel>> {
         let mut store = GeometryStore::instance().lock().unwrap();
         if let Some(shared) = store.find_model(id) {
             return Some(shared);
         }
         let model = Self::load_raw(id)?;
-        Some(store.publish_model(id, model))
+        Some(store.publish_model(id, model.into()))
     }
 
     /// The raw decode from the unpacked metadata (the pre-task-5 `load`
@@ -1221,7 +1323,7 @@ impl Model {
 
     /// `Model.combineForAnim(models, count)` from client-ts; dedupes vertices
     /// through `addPoint` and copies render metadata.
-    pub fn combine_for_anim(models: &[Option<Model>], count: usize) -> Model {
+    pub fn combine_for_anim<T: AsRef<Model>>(models: &[Option<T>], count: usize) -> Model {
         let mut combined = Model::default();
         store().lock().unwrap().loaded += 1;
 
@@ -1233,6 +1335,7 @@ impl Model {
         combined.priority = -1;
 
         for model in models.iter().take(count).flatten() {
+            let model = model.as_ref();
             combined.num_points += model.num_points;
             combined.num_faces += model.num_faces;
             combined.num_t += model.num_t;
@@ -1287,6 +1390,7 @@ impl Model {
         combined.num_t = 0;
 
         for model in models.iter().take(count).flatten() {
+            let model = model.as_ref();
             for f in 0..model.num_faces as usize {
                 if copy_render_type {
                     if let Some(src) = &model.face_render_type {
@@ -1348,7 +1452,7 @@ impl Model {
 
     /// `Model.combine(models, count)` from client-ts; lit models are merged
     /// with their precomputed vertex colours.
-    pub fn combine(models: &[Model], count: usize) -> Model {
+    pub fn combine<T: AsRef<Model>>(models: &[T], count: usize) -> Model {
         let mut combined = Model::default();
         store().lock().unwrap().loaded += 1;
 
@@ -1360,6 +1464,7 @@ impl Model {
         combined.priority = -1;
 
         for model in models.iter().take(count) {
+            let model = model.as_ref();
             combined.num_points += model.num_points;
             combined.num_faces += model.num_faces;
             combined.num_t += model.num_t;
@@ -1415,6 +1520,7 @@ impl Model {
         combined.num_t = 0;
 
         for model in models.iter().take(count) {
+            let model = model.as_ref();
             let vertex_count = combined.num_points;
             for v in 0..model.num_points as usize {
                 combined.point_x.as_mut().unwrap()[combined.num_points as usize] =
@@ -1797,23 +1903,6 @@ impl Model {
         )?;
         Self::byte_total_add(&mut bytes, labels.len(), std::mem::size_of::<i32>())?;
         Some(bytes)
-    }
-
-    pub fn try_prepare_anim_for_render(&mut self, budget: &ByteBudget) -> Result<(), RenderLimit> {
-        let vertex_bytes = Self::checked_label_table_bytes(self.vertex_label.as_ref())
-            .ok_or_else(|| Self::render_error_for_overflow(budget))?;
-        let face_bytes = Self::checked_label_table_bytes(self.face_label.as_ref())
-            .ok_or_else(|| Self::render_error_for_overflow(budget))?;
-        let current_bytes = self
-            .checked_retained_bytes(true)
-            .ok_or_else(|| Self::render_error_for_overflow(budget))?;
-        let peak = current_bytes
-            .checked_add(vertex_bytes)
-            .and_then(|bytes| bytes.checked_add(face_bytes))
-            .ok_or_else(|| Self::render_error_for_overflow(budget))?;
-        self.resize_render_charge(budget, peak)?;
-        self.prepare_anim();
-        self.resize_render_charge(budget, self.retained_bytes())
     }
 
     pub fn prepare_anim(&mut self) {
@@ -2312,24 +2401,6 @@ impl Model {
             let _final_running = allocated.checked_sub(old_shared_bytes)?;
         }
         Some(peak)
-    }
-
-    pub fn try_calculate_normals_for_render(
-        &mut self,
-        ambient: i32,
-        contrast: i32,
-        x: i32,
-        y: i32,
-        z: i32,
-        do_not_share_light: bool,
-        budget: &ByteBudget,
-    ) -> Result<(), RenderLimit> {
-        let peak = self
-            .checked_calculate_normals_peak_bytes(do_not_share_light)
-            .ok_or_else(|| Self::render_error_for_overflow(budget))?;
-        self.resize_render_charge(budget, peak)?;
-        self.calculate_normals(ambient, contrast, x, y, z, do_not_share_light);
-        self.resize_render_charge(budget, self.retained_bytes())
     }
 
     pub fn calculate_normals(

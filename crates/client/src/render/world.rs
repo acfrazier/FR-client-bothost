@@ -29,8 +29,8 @@ use crate::core::world::{
     ground_h, tile_at, tile_at_mut, World, MAX_ACTIVE_OCCLUDERS, MAX_OCCLUDERS, OCCLUDER_LEVELS,
 };
 use crate::dash3d::{
-    wrapping_cross, ClientLocAnim, ClientObj, Ground, LocAngle, LocLayer, LocShape, Model,
-    QuickGround, SceneModel,
+    model::RenderModel, wrapping_cross, ClientLocAnim, ClientObj, Ground, LocAngle, LocLayer,
+    LocShape, Model, QuickGround, SceneModel,
 };
 use crate::graphics::{Pix2D, Pix3D, Pix3DDraw};
 use crate::render::budget::{
@@ -469,6 +469,8 @@ pub struct RenderWorld {
     /// level-0 content); never mutated after the build, so each slot
     /// resolves once.
     linked_models: Vec<Option<Box<TileModels>>>,
+    /// One admission charge covers every boxed tile-model cache entry.
+    tile_model_charge: Option<BudgetCharge>,
     /// Parallel to the sim `World.sprites` arena: each sprite's resolved
     /// `SceneModel`. Scene sprites decode from their typecode; dynamic
     /// sprites (players/npcs/projectiles/spot-anims) get their model
@@ -507,10 +509,28 @@ struct TileModels {
     obj_bottom: Option<SceneModel>,
     obj_middle: Option<SceneModel>,
     obj_top: Option<SceneModel>,
-    _charge: Option<BudgetCharge>,
 }
 
-type PlacedLocModel = (i32, i32, i32, i32, Model);
+struct DetachedTileModels {
+    // Keep the box first so its allocation drops before its detached charge.
+    tile: Option<Box<TileModels>>,
+    charge: Option<BudgetCharge>,
+}
+
+impl DetachedTileModels {
+    fn empty() -> Self {
+        Self {
+            tile: None,
+            charge: None,
+        }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut TileModels> {
+        self.tile.as_deref_mut()
+    }
+}
+
+type PlacedLocModel = (i32, i32, i32, i32, RenderModel);
 type ObjModelSlots<'a> = (
     &'a mut Option<SceneModel>,
     &'a mut Option<SceneModel>,
@@ -632,6 +652,7 @@ impl RenderWorld {
             ground_draw_texture_vertex_z: [0; 6],
             tile_models: Vec::new(),
             linked_models: Vec::new(),
+            tile_model_charge: None,
             sprite_models: Vec::new(),
             sprite_stamps: Vec::new(),
             share_tic: 0,
@@ -644,7 +665,7 @@ impl RenderWorld {
     }
 
     fn prepare_fixed_buffers(&mut self) -> Result<(), RenderLimit> {
-        self.bind_head_budget();
+        self.bind_head_budget()?;
         let visibility = 8 * 32 * VIS_ROW_SIZE;
         let additional = visibility.saturating_sub(self.vis_backing.len());
         reserve_vec(
@@ -674,7 +695,7 @@ impl RenderWorld {
     }
 
     pub(crate) fn materialize_overlay(&mut self, world: &mut World) -> Result<(), RenderLimit> {
-        self.bind_head_budget();
+        self.bind_head_budget()?;
         if let Some(budget) = self.head_misc.as_ref() {
             let bytes = world
                 .overlay_heap_allocations(true)
@@ -693,7 +714,7 @@ impl RenderWorld {
     }
 
     pub(crate) fn prepare_dynamic_storage(&mut self, world: &mut World) -> Result<(), RenderLimit> {
-        self.bind_head_budget();
+        self.bind_head_budget()?;
         let Some(budget) = self.head_misc.as_ref() else {
             return Ok(());
         };
@@ -1018,7 +1039,7 @@ impl RenderWorld {
     }
 
     fn grow_tile_models(&mut self, index: usize) -> Result<(), RenderLimit> {
-        self.bind_head_budget();
+        self.bind_head_budget()?;
         let additional = index
             .saturating_add(1)
             .saturating_sub(self.tile_models.len());
@@ -1034,7 +1055,7 @@ impl RenderWorld {
     }
 
     fn grow_linked_models(&mut self, index: usize) -> Result<(), RenderLimit> {
-        self.bind_head_budget();
+        self.bind_head_budget()?;
         let additional = index
             .saturating_add(1)
             .saturating_sub(self.linked_models.len());
@@ -1050,7 +1071,7 @@ impl RenderWorld {
     }
 
     fn grow_sprite_arrays(&mut self, index: usize) -> Result<(), RenderLimit> {
-        self.bind_head_budget();
+        self.bind_head_budget()?;
         let additional = index
             .saturating_add(1)
             .saturating_sub(self.sprite_models.len());
@@ -1086,39 +1107,129 @@ impl RenderWorld {
         let index = self.tile_index(world, level, x, z);
         self.grow_tile_models(index)?;
         if self.tile_models[index].is_none() {
-            let charge = self
-                .head_misc
-                .as_ref()
-                .map(|budget| budget.reserve(std::mem::size_of::<TileModels>()))
-                .transpose()?;
-            self.tile_models[index] = Some(Box::new(TileModels {
-                _charge: charge,
-                ..TileModels::default()
-            }));
+            let tile = self.new_tile_model_box()?;
+            self.tile_models[index] = Some(tile);
         }
         Ok(self.tile_models[index]
             .as_deref_mut()
             .expect("initialized tile slot"))
     }
 
-    fn bind_head_budget(&mut self) {
-        if self.head_misc.is_none() {
-            self.head_misc = RenderBudget::current_resource(RenderResource::HeadMisc);
+    fn new_tile_model_box(&mut self) -> Result<Box<TileModels>, RenderLimit> {
+        let charge = self
+            .head_misc
+            .as_ref()
+            .map(|budget| budget.reserve(std::mem::size_of::<TileModels>()))
+            .transpose()?;
+        let tile = Box::new(TileModels::default());
+        if let Some(charge) = charge {
+            self.merge_tile_model_charge(charge);
+        }
+        Ok(tile)
+    }
+
+    fn merge_tile_model_charge(&mut self, charge: BudgetCharge) {
+        if let Some(existing) = self.tile_model_charge.as_mut() {
+            existing.absorb(charge);
+        } else {
+            self.tile_model_charge = Some(charge);
+        }
+    }
+
+    fn bind_head_budget(&mut self) -> Result<(), RenderLimit> {
+        if self.head_misc.is_some() {
+            return Ok(());
+        }
+        let Some(budget) = RenderBudget::current_resource(RenderResource::HeadMisc) else {
+            return Ok(());
+        };
+        let boxes = self
+            .tile_models
+            .iter()
+            .chain(&self.linked_models)
+            .flatten()
+            .count();
+        if boxes != 0 {
+            let bytes = boxes
+                .checked_mul(std::mem::size_of::<TileModels>())
+                .ok_or_else(|| {
+                    RenderLimit::new(RenderResource::HeadMisc, usize::MAX, budget.maximum())
+                })?;
+            match self.tile_model_charge.as_mut() {
+                Some(charge) => charge.resize(bytes)?,
+                None => self.tile_model_charge = Some(budget.reserve(bytes)?),
+            }
+        }
+        self.head_misc = Some(budget);
+        Ok(())
+    }
+
+    fn clear_tile_models(&mut self) {
+        self.tile_models.clear();
+        self.linked_models.clear();
+        self.tile_model_charge = None;
+    }
+
+    fn take_tile_model_box(&mut self, index: usize, linked: bool) -> DetachedTileModels {
+        let present = if linked {
+            self.linked_models
+                .get(index)
+                .is_some_and(|slot| slot.is_some())
+        } else {
+            self.tile_models
+                .get(index)
+                .is_some_and(|slot| slot.is_some())
+        };
+        if !present {
+            return DetachedTileModels::empty();
+        }
+        let charge = self
+            .tile_model_charge
+            .as_mut()
+            .map(|charge| charge.split(std::mem::size_of::<TileModels>()));
+        let tile = if linked {
+            self.linked_models.get_mut(index).and_then(Option::take)
+        } else {
+            self.tile_models.get_mut(index).and_then(Option::take)
+        };
+        match tile {
+            Some(tile) => DetachedTileModels {
+                tile: Some(tile),
+                charge,
+            },
+            None => {
+                if let Some(charge) = charge {
+                    self.merge_tile_model_charge(charge);
+                }
+                DetachedTileModels::empty()
+            }
+        }
+    }
+
+    fn restore_tile_model_box(
+        &mut self,
+        index: usize,
+        linked: bool,
+        mut detached: DetachedTileModels,
+    ) {
+        let Some(tile) = detached.tile.take() else {
+            return;
+        };
+        if let Some(charge) = detached.charge.take() {
+            self.merge_tile_model_charge(charge);
+        }
+        if linked {
+            self.linked_models[index] = Some(tile);
+        } else {
+            self.tile_models[index] = Some(tile);
         }
     }
 
     fn linked_slot(&mut self, index: usize) -> Result<&mut TileModels, RenderLimit> {
         self.grow_linked_models(index)?;
         if self.linked_models[index].is_none() {
-            let charge = self
-                .head_misc
-                .as_ref()
-                .map(|budget| budget.reserve(std::mem::size_of::<TileModels>()))
-                .transpose()?;
-            self.linked_models[index] = Some(Box::new(TileModels {
-                _charge: charge,
-                ..TileModels::default()
-            }));
+            let tile = self.new_tile_model_box()?;
+            self.linked_models[index] = Some(tile);
         }
         Ok(self.linked_models[index]
             .as_deref_mut()
@@ -2139,7 +2250,7 @@ impl RenderWorld {
         cache: &Cache,
         loop_cycle: i32,
         index: usize,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         match self
             .sprite_model_mut(world, cache, loop_cycle, index)?
             .as_mut()
@@ -2254,7 +2365,7 @@ impl RenderWorld {
             for tile_x in 0..world.max_tile_x {
                 for tile_z in 0..world.max_tile_z {
                     let index = self.tile_index(world, level, tile_x, tile_z);
-                    let mut tile = self.tile_models.get_mut(index).and_then(|t| t.take());
+                    let mut tile = self.take_tile_model_box(index, false);
 
                     if let Some(tile) = tile.as_mut() {
                         if let Some(model1) = tile
@@ -2350,9 +2461,7 @@ impl RenderWorld {
                             );
                         }
                     }
-                    if let Some(tile) = tile {
-                        self.tile_models[index] = Some(tile);
-                    }
+                    self.restore_tile_model_box(index, false, tile);
 
                     // The tile's scene sprites (shared across the tiles a
                     // multi-tile sprite spans, so a large loc merges from
@@ -2413,7 +2522,7 @@ impl RenderWorld {
                 };
 
                 let index = self.tile_index(world, 0, tile_x, tile_z);
-                let mut tile = self.linked_models.get_mut(index).and_then(|t| t.take());
+                let mut tile = self.take_tile_model_box(index, true);
                 if let Some(tile) = tile.as_mut() {
                     if let Some(model1) = tile
                         .wall_model1
@@ -2453,9 +2562,7 @@ impl RenderWorld {
                         }
                     }
                 }
-                if let Some(tile) = tile {
-                    self.linked_models[index] = Some(tile);
-                }
+                self.restore_tile_model_box(index, true, tile);
 
                 for i in 0..linked.sprite_count as usize {
                     let Some(sprite_index) = linked.sprite(i) else {
@@ -2513,7 +2620,7 @@ impl RenderWorld {
     ) -> Result<(), RenderLimit> {
         if tile_x < world.max_tile_x {
             let index = self.tile_index(world, level, tile_x + 1, tile_z);
-            let mut tile = self.tile_models.get_mut(index).and_then(|t| t.take());
+            let mut tile = self.take_tile_model_box(index, false);
             if let Some(model_b) = tile
                 .as_mut()
                 .and_then(|t| t.gd_model.as_mut())
@@ -2525,14 +2632,12 @@ impl RenderWorld {
                     self.model_share_light(model, model_b, 128, 0, 0, true)?;
                 }
             }
-            if let Some(tile) = tile {
-                self.tile_models[index] = Some(tile);
-            }
+            self.restore_tile_model_box(index, false, tile);
         }
 
         if tile_z < world.max_tile_x {
             let index = self.tile_index(world, level, tile_x, tile_z + 1);
-            let mut tile = self.tile_models.get_mut(index).and_then(|t| t.take());
+            let mut tile = self.take_tile_model_box(index, false);
             if let Some(model_b) = tile
                 .as_mut()
                 .and_then(|t| t.gd_model.as_mut())
@@ -2544,14 +2649,12 @@ impl RenderWorld {
                     self.model_share_light(model, model_b, 0, 0, 128, true)?;
                 }
             }
-            if let Some(tile) = tile {
-                self.tile_models[index] = Some(tile);
-            }
+            self.restore_tile_model_box(index, false, tile);
         }
 
         if tile_x < world.max_tile_x && tile_z < world.max_tile_z {
             let index = self.tile_index(world, level, tile_x + 1, tile_z + 1);
-            let mut tile = self.tile_models.get_mut(index).and_then(|t| t.take());
+            let mut tile = self.take_tile_model_box(index, false);
             if let Some(model_b) = tile
                 .as_mut()
                 .and_then(|t| t.gd_model.as_mut())
@@ -2563,14 +2666,12 @@ impl RenderWorld {
                     self.model_share_light(model, model_b, 128, 0, 128, true)?;
                 }
             }
-            if let Some(tile) = tile {
-                self.tile_models[index] = Some(tile);
-            }
+            self.restore_tile_model_box(index, false, tile);
         }
 
         if tile_x < world.max_tile_x && tile_z > 0 {
             let index = self.tile_index(world, level, tile_x + 1, tile_z - 1);
-            let mut tile = self.tile_models.get_mut(index).and_then(|t| t.take());
+            let mut tile = self.take_tile_model_box(index, false);
             if let Some(model_b) = tile
                 .as_mut()
                 .and_then(|t| t.gd_model.as_mut())
@@ -2582,9 +2683,7 @@ impl RenderWorld {
                     self.model_share_light(model, model_b, 128, 0, -128, true)?;
                 }
             }
-            if let Some(tile) = tile {
-                self.tile_models[index] = Some(tile);
-            }
+            self.restore_tile_model_box(index, false, tile);
         }
         Ok(())
     }
@@ -2648,11 +2747,7 @@ impl RenderWorld {
                             / 4);
 
                     let candidate_index = self.tile_index(world, l, x, z);
-                    let mut candidate = self
-                        .tile_models
-                        .get_mut(candidate_index)
-                        .and_then(|t| t.take());
-
+                    let mut candidate = self.take_tile_model_box(candidate_index, false);
                     if let Some(candidate) = candidate.as_mut() {
                         if let Some(model_b) = candidate
                             .wall_model1
@@ -2691,9 +2786,7 @@ impl RenderWorld {
                             }
                         }
                     }
-                    if let Some(candidate) = candidate {
-                        self.tile_models[candidate_index] = Some(candidate);
-                    }
+                    self.restore_tile_model_box(candidate_index, false, candidate);
 
                     if let Some(t) = tile_at(&world.squares, l, x, z) {
                         for i in 0..t.sprite_count as usize {
@@ -2937,15 +3030,13 @@ impl RenderWorld {
             }
         }
         if world.build_generation != self.last_build_generation {
-            self.tile_models.clear();
-            self.linked_models.clear();
+            self.clear_tile_models();
             self.sprite_models.clear();
             self.sprite_stamps.clear();
             self.last_build_generation = world.build_generation;
         }
         if world.share_light_pending {
-            self.tile_models.clear();
-            self.linked_models.clear();
+            self.clear_tile_models();
             self.sprite_models.clear();
             self.sprite_stamps.clear();
             self.run_share_light(world, cache, loop_cycle)?;
@@ -7310,7 +7401,7 @@ mod fill_java_order_tests {
     ) {
         world.add_scenery(0, x, z, 2000, typecode, 0, width, length, 0, 0, 0, 0, 0);
         let index = world.last_sprite_index().expect("sprite pushed");
-        rw.set_sprite_model(world, index, Some(SceneModel::Model(model)))
+        rw.set_sprite_model(world, index, Some(SceneModel::Model(model.into())))
             .unwrap();
     }
 
@@ -7328,7 +7419,7 @@ mod fill_java_order_tests {
             0,
             x,
             z,
-            Some(SceneModel::Model(corner_wall_model())),
+            Some(SceneModel::Model(corner_wall_model().into())),
             None,
         )
         .unwrap();
@@ -7490,8 +7581,12 @@ mod fill_java_order_tests {
         let index = world
             .add_dynamic(0, 7 * 128 + 120, 2000, 8 * 128 + 64, 200, 0, 60, false)
             .unwrap();
-        rw.set_sprite_model(&world, index, Some(SceneModel::Model(ns_box_model())))
-            .unwrap();
+        rw.set_sprite_model(
+            &world,
+            index,
+            Some(SceneModel::Model(ns_box_model().into())),
+        )
+        .unwrap();
         place_wall(&mut rw, &mut world, 7, 8, 100, 8);
         let events = render_traced(&mut world, &mut rw, 7 * 128, 6 * 128);
         assert!(
@@ -7588,7 +7683,7 @@ mod wall_anim_377_tests {
     fn r377_non_l_loc_anim_preserves_static_second_wall_model() {
         let cache = cache_377();
         let mut world = wall_world(LocShape::WALL_L);
-        let model2 = Arc::new(Model::default());
+        let model2 = Arc::new(RenderModel::default());
         let mut renderer = RenderWorld::new();
         renderer
             .set_wall_model(
@@ -7693,7 +7788,7 @@ mod wall_anim_377_tests {
                 0,
                 0,
                 None,
-                Some(SceneModel::Model(Model::default())),
+                Some(SceneModel::Model(RenderModel::default())),
             )
             .expect("the render budget admits the fixture");
         world
@@ -8038,6 +8133,117 @@ mod budget_capture_tests {
             pix.capture.as_ref().unwrap().vertices().is_empty(),
             "the rejected capture must retain no vertices"
         );
+    }
+
+    #[test]
+    fn tile_model_boxes_share_one_budget_charge_and_release_on_clear_and_drop() {
+        let tile_bytes = std::mem::size_of::<TileModels>();
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(tile_bytes, 4704);
+
+        let world = World::new(vec![vec![vec![0; 5]; 5]], 4, 1, 4);
+        let mut render = RenderWorld::new();
+        render.slot(&world, 0, 1, 1).unwrap();
+        let index = render.tile_index(&world, 0, 1, 1);
+        render.linked_slot(index).unwrap();
+        assert!(render.tile_model_charge.is_none());
+
+        let expected = 2 * tile_bytes;
+        let refused = fixture(0, expected - 1);
+        let refused_head = refused
+            .for_resource(RenderResource::HeadMisc)
+            .expect("HeadMisc is a byte-budget resource");
+        {
+            let _scope = refused.scope();
+            let error = render.bind_head_budget().unwrap_err();
+            assert_eq!(error.resource(), RenderResource::HeadMisc);
+        }
+        assert!(render.head_misc.is_none());
+        assert!(render.tile_model_charge.is_none());
+        assert_eq!(refused_head.live(), 0);
+
+        let budget = fixture(0, expected);
+        let head = budget
+            .for_resource(RenderResource::HeadMisc)
+            .expect("HeadMisc is a byte-budget resource");
+        {
+            let _scope = budget.scope();
+            render.bind_head_budget().unwrap();
+        }
+        assert_eq!(render.tile_model_charge.as_ref().unwrap().bytes(), expected);
+        assert_eq!(head.live(), expected);
+
+        let retained_before = render.retained_render_bytes().1;
+        render.clear_tile_models();
+        assert_eq!(retained_before - render.retained_render_bytes().1, expected);
+        assert_eq!(head.live(), 0);
+
+        {
+            let _scope = budget.scope();
+            render.slot(&world, 0, 1, 1).unwrap();
+        }
+        assert_eq!(
+            render.tile_model_charge.as_ref().unwrap().bytes(),
+            tile_bytes
+        );
+        drop(render);
+        assert_eq!(head.live(), 0);
+    }
+
+    #[test]
+    fn tile_model_box_budget_refusal_precedes_box_allocation() {
+        let world = World::new(vec![vec![vec![0; 5]; 5]], 4, 1, 4);
+        let mut render = RenderWorld::new();
+        let index = render.tile_index(&world, 0, 1, 1);
+        render.grow_tile_models(index).unwrap();
+        let vector_bytes =
+            render.tile_models.capacity() * std::mem::size_of::<Option<Box<TileModels>>>();
+        let tile_bytes = std::mem::size_of::<TileModels>();
+        let budget = fixture(0, vector_bytes + tile_bytes - 1);
+        let head = budget
+            .for_resource(RenderResource::HeadMisc)
+            .expect("HeadMisc is a byte-budget resource");
+        let _scope = budget.scope();
+
+        ALLOCATION_CALLS.with(|count| count.set(Some(0)));
+        let error = match render.slot(&world, 0, 1, 1) {
+            Err(error) => error,
+            Ok(_) => panic!("tile model must be refused before Box allocation"),
+        };
+        let allocations = ALLOCATION_CALLS.with(|count| count.replace(None).unwrap());
+
+        assert_eq!(error.resource(), RenderResource::HeadMisc);
+        assert_eq!(allocations, 0, "tile admission precedes Box allocation");
+        assert!(render.tile_models[index].is_none());
+        assert!(render.tile_model_charge.is_none());
+        assert_eq!(head.live(), vector_bytes);
+    }
+
+    #[test]
+    fn detached_tile_model_charge_releases_on_unwind() {
+        let world = World::new(vec![vec![vec![0; 5]; 5]], 4, 1, 4);
+        let mut render = RenderWorld::new();
+        let budget = fixture(0, usize::MAX);
+        let head = budget
+            .for_resource(RenderResource::HeadMisc)
+            .expect("HeadMisc is a byte-budget resource");
+        let _scope = budget.scope();
+        render.slot(&world, 0, 1, 1).unwrap();
+        let index = render.tile_index(&world, 0, 1, 1);
+        let tile_bytes = std::mem::size_of::<TileModels>();
+        let before = head.live();
+
+        let unwind = catch_unwind(AssertUnwindSafe(|| {
+            let detached = render.take_tile_model_box(index, false);
+            assert!(detached.tile.is_some());
+            assert!(detached.charge.is_some());
+            panic!("exercise detached tile model cleanup");
+        }));
+
+        assert!(unwind.is_err());
+        assert!(render.tile_models[index].is_none());
+        assert_eq!(render.tile_model_charge.as_ref().unwrap().bytes(), 0);
+        assert_eq!(head.live(), before - tile_bytes);
     }
 }
 

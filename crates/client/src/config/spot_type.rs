@@ -3,6 +3,7 @@
 // `init` when `SeqType.list` exists).
 use std::sync::{Mutex, OnceLock};
 
+use crate::dash3d::model::RenderModel;
 use crate::dash3d::Model;
 use crate::datastruct::LruCache;
 use crate::io::{JagFile, Packet};
@@ -11,8 +12,8 @@ use crate::render::budget::{ByteBudget, RenderLimit};
 // Process-wide by design: an LRU of decoded, immutable models shared by
 // every client (the TS `modelCache` static). Cache bookkeeping, not
 // per-client draw state; eviction is LRU so clients only contend on the lock.
-fn model_cache() -> &'static Mutex<LruCache<Model>> {
-    static CACHE: OnceLock<Mutex<LruCache<Model>>> = OnceLock::new();
+fn model_cache() -> &'static Mutex<LruCache<RenderModel>> {
+    static CACHE: OnceLock<Mutex<LruCache<RenderModel>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(LruCache::new(30)))
 }
 
@@ -98,7 +99,7 @@ impl SpotType {
         {
             let mut cache = model_cache().lock().unwrap();
             if let Some(model) = cache.find(self.id as i64) {
-                return Some(model.clone());
+                return Some(model.as_ref().clone());
             }
         }
 
@@ -117,14 +118,14 @@ impl SpotType {
         model_cache()
             .lock()
             .unwrap()
-            .put(model.clone(), self.id as i64);
+            .put(model.clone().into(), self.id as i64);
         Some(model)
     }
 
     pub fn try_get_temp_model2_for_render(
         &self,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         {
             let mut cache = model_cache().lock().unwrap();
             if let Some(model) = cache.find(self.id as i64) {

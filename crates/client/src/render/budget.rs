@@ -440,6 +440,32 @@ impl BudgetCharge {
     pub(crate) fn belongs_to(&self, budget: &ByteBudget) -> bool {
         Arc::ptr_eq(&self.state, &budget.state)
     }
+    /// Split bytes from this reservation without changing the budget total.
+    /// The returned charge may be dropped or absorbed back into this owner.
+    pub(crate) fn split(&mut self, bytes: usize) -> Self {
+        assert!(
+            bytes <= self.bytes,
+            "cannot split more than the reserved bytes"
+        );
+        self.bytes -= bytes;
+        Self {
+            resource: self.resource,
+            state: Arc::clone(&self.state),
+            bytes,
+        }
+    }
+
+    /// Transfer another reservation for this same owner without a second
+    /// admission or a change to the live-byte total.
+    pub(crate) fn absorb(&mut self, mut other: Self) {
+        assert_eq!(self.resource, other.resource);
+        assert!(Arc::ptr_eq(&self.state, &other.state));
+        self.bytes = self
+            .bytes
+            .checked_add(other.bytes)
+            .expect("absorbed budget charges fit their shared live total");
+        other.bytes = 0;
+    }
 
     /// Grow or shrink a live reservation before changing its allocation.
     pub fn resize(&mut self, bytes: usize) -> Result<(), RenderLimit> {
@@ -508,7 +534,23 @@ pub(crate) fn reserve_vec<T>(
     budget: Option<&ByteBudget>,
 ) -> Result<(), RenderLimit> {
     let Some(budget) = budget else {
-        values.reserve(additional);
+        let Some(required_len) = values.len().checked_add(additional) else {
+            values.reserve(additional);
+            return Ok(());
+        };
+        if required_len <= values.capacity() {
+            return Ok(());
+        }
+        let target_capacity = required_len
+            .checked_next_power_of_two()
+            .unwrap_or(required_len);
+        let additional = target_capacity - values.len();
+        if values.capacity() == 0 {
+            // Keep Vec's initial minimum allocation for small element types.
+            values.reserve(additional);
+        } else {
+            values.reserve_exact(additional);
+        }
         return Ok(());
     };
 
@@ -1553,5 +1595,18 @@ mod tests {
             growing_budget.live(),
             values.capacity() * std::mem::size_of::<u32>()
         );
+    }
+
+    #[test]
+    fn unscoped_vector_growth_rounds_to_push_capacity() {
+        let mut initial = Vec::<u8>::new();
+        let mut charge = None;
+        reserve_vec(&mut initial, 1, &mut charge, None).unwrap();
+        assert_eq!(initial.capacity(), 8);
+
+        let mut values = Vec::<u8>::with_capacity(570);
+        values.resize(570, 0);
+        reserve_vec(&mut values, 1, &mut charge, None).unwrap();
+        assert_eq!(values.capacity(), 1024);
     }
 }

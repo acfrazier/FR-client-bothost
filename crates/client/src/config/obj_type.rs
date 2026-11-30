@@ -5,6 +5,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::config::Cache;
+use crate::dash3d::model::RenderModel;
 use crate::dash3d::store::ModelStore;
 use crate::dash3d::Model;
 use crate::datastruct::LruCache;
@@ -15,8 +16,8 @@ use crate::render::budget::{BudgetCharge, ByteBudget, RenderBudget, RenderLimit,
 // Process-wide by design: an LRU of decoded, immutable models shared by
 // every client (the TS `modelCache` static). Cache bookkeeping, not
 // per-client draw state; eviction is LRU so clients only contend on the lock.
-fn model_cache() -> &'static Mutex<LruCache<Model>> {
-    static CACHE: OnceLock<Mutex<LruCache<Model>>> = OnceLock::new();
+fn model_cache() -> &'static Mutex<LruCache<RenderModel>> {
+    static CACHE: OnceLock<Mutex<LruCache<RenderModel>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(LruCache::new(50)))
 }
 
@@ -437,7 +438,7 @@ impl ObjType {
         {
             let mut cache = model_cache().lock().unwrap();
             if let Some(model) = cache.find(self.id as i64) {
-                return Some(model.clone());
+                return Some(model.as_ref().clone());
             }
         }
 
@@ -459,7 +460,7 @@ impl ObjType {
         model_cache()
             .lock()
             .unwrap()
-            .put(model.clone(), self.id as i64);
+            .put(model.clone().into(), self.id as i64);
         Some(model)
     }
 
@@ -468,7 +469,7 @@ impl ObjType {
         cache: &Cache,
         count: i32,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         if count > 1 {
             if let (Some(countobj), Some(countco)) = (&self.countobj, &self.countco) {
                 let mut id = -1;
@@ -505,7 +506,7 @@ impl ObjType {
         cache: &Cache,
         count: i32,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         if let (Some(countobj), Some(countco)) = (&self.countobj, &self.countco) {
             if count > 1 {
                 let mut id = -1;
@@ -677,7 +678,7 @@ impl ObjType {
             let Some(model) = obj.get_model_lit(cache, 1) else {
                 return Ok(None);
             };
-            model
+            model.into()
         };
 
         let output_charge = if let Some((_, head_misc, _)) = budgets {
@@ -896,7 +897,7 @@ impl ObjType {
         &self,
         gender: i32,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         let id1 = if gender == 1 {
             self.womanwear
         } else {
@@ -1004,7 +1005,7 @@ impl ObjType {
         &self,
         gender: i32,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         let (head1, head2) = if gender == 1 {
             (self.womanhead, self.womanhead2)
         } else {

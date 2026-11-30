@@ -2,6 +2,7 @@
 // `Client.loopCycle` moves in as a parameter; `SeqType.list[seq]` is looked
 // up through the `Cache`.
 use crate::config::Cache;
+use crate::dash3d::model::RenderModel;
 use crate::dash3d::Model;
 
 use crate::render::budget::{ByteBudget, RenderLimit};
@@ -157,7 +158,7 @@ impl ClientLocAnim {
         loop_cycle: i32,
         varps: Option<&[i32]>,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         if let Some(seq_id) = self.anim {
             let seq = cache.seq(seq_id);
             let mut delta = loop_cycle - self.anim_cycle;

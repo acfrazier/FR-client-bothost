@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use crate::config::Cache;
+use crate::dash3d::model::RenderModel;
 use crate::dash3d::{
     ClientEntity, ClientLocAnim, ClientNpc, ClientObj, ClientPlayer, ClientProj, MapSpotAnim, Model,
 };
@@ -20,7 +21,7 @@ use crate::render::budget::{
 pub(crate) fn try_load_models_for_render(
     ids: &[i32],
     budget: &ByteBudget,
-) -> Result<(Vec<Option<Model>>, BudgetCharge), RenderLimit> {
+) -> Result<(Vec<Option<RenderModel>>, BudgetCharge), RenderLimit> {
     let mut models = Vec::new();
     let mut charge = None;
     reserve_vec(&mut models, ids.len(), &mut charge, Some(budget))?;
@@ -48,8 +49,8 @@ pub(crate) fn shared_model_budget(fallback: &ByteBudget) -> ByteBudget {
 /// `Arc` from the loc LRU / GeometryStore, not a per-tile owned clone.
 #[allow(clippy::large_enum_variant)]
 pub enum SceneModel {
-    Model(Model),
-    Shared(Arc<Model>),
+    Model(RenderModel),
+    Shared(Arc<RenderModel>),
     Obj(ClientObj),
     LocAnim(ClientLocAnim),
     Player(ClientPlayer),
@@ -57,6 +58,8 @@ pub enum SceneModel {
     Proj(ClientProj),
     SpotAnim(MapSpotAnim),
 }
+
+const _: [(); std::mem::size_of::<Model>()] = [(); std::mem::size_of::<Option<SceneModel>>()];
 
 fn entity_heap_bytes(entity: &ClientEntity) -> usize {
     let route_x_bytes = entity
@@ -95,7 +98,12 @@ impl SceneModel {
             | SceneModel::SpotAnim(_) => 0,
             SceneModel::Player(player) => entity_heap_bytes(&player.entity)
                 .saturating_add(player.name.as_ref().map_or(0, |name| name.capacity()))
-                .saturating_add(player.loc_model.as_deref().map_or(0, Model::retained_bytes)),
+                .saturating_add(
+                    player
+                        .loc_model
+                        .as_deref()
+                        .map_or(0, RenderModel::retained_bytes),
+                ),
             SceneModel::Npc(npc) => entity_heap_bytes(&npc.entity),
             SceneModel::Proj(proj) => proj.seq_delays.as_ref().map_or(0, |delays| {
                 delays.capacity().saturating_mul(std::mem::size_of::<i32>())
@@ -107,7 +115,7 @@ impl SceneModel {
     pub fn as_model(&self) -> Option<&Model> {
         match self {
             SceneModel::Model(model) => Some(model),
-            SceneModel::Shared(model) => Some(model.as_ref()),
+            SceneModel::Shared(model) => Some(model.as_ref().as_ref()),
             _ => None,
         }
     }
@@ -115,7 +123,7 @@ impl SceneModel {
     pub fn as_model_mut(&mut self) -> Option<&mut Model> {
         match self {
             SceneModel::Model(model) => Some(model),
-            SceneModel::Shared(model) => Some(Arc::make_mut(model)),
+            SceneModel::Shared(model) => Some(&mut **Arc::make_mut(model)),
             _ => None,
         }
     }
@@ -135,7 +143,7 @@ impl SceneModel {
         }
         Ok(match self {
             SceneModel::Model(model) => Some(model),
-            SceneModel::Shared(shared) => Some(Arc::make_mut(shared)),
+            SceneModel::Shared(shared) => Some(&mut **Arc::make_mut(shared)),
             _ => None,
         })
     }
@@ -144,8 +152,8 @@ impl SceneModel {
     /// concrete model source held by the scene slot.
     pub fn get_temp_model(&mut self, cache: &Cache, loop_cycle: i32) -> Option<Model> {
         match self {
-            SceneModel::Model(model) => Some(model.clone()),
-            SceneModel::Shared(model) => Some((**model).clone()),
+            SceneModel::Model(model) => Some(model.as_ref().clone()),
+            SceneModel::Shared(model) => Some(model.as_ref().as_ref().clone()),
             SceneModel::Obj(obj) => obj.get_temp_model(cache, loop_cycle),
             SceneModel::LocAnim(anim) => anim.get_temp_model(cache, loop_cycle),
             SceneModel::Player(player) => player.get_temp_model(cache, loop_cycle),
@@ -175,9 +183,11 @@ impl SceneModel {
         cache: &Cache,
         loop_cycle: i32,
         varps: &[i32],
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         if !RenderBudget::is_scoped() {
-            return Ok(self.get_temp_model_with_varps(cache, loop_cycle, varps));
+            return Ok(self
+                .get_temp_model_with_varps(cache, loop_cycle, varps)
+                .map(Into::into));
         }
         let budget = temp_model_budget()?;
         match self {

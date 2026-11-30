@@ -224,7 +224,7 @@ fn cpu_renders_maze_wall_and_textured_door() {
         rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
             .unwrap();
         world.set_wall(0, 1, 2, 2000, wall_type, 0, loc_id as i32, 0, 0, 0, 0, 0);
-        rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model)), None)
+        rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model.into())), None)
             .unwrap();
         rw.share_light(&mut world, 64, 768, -50, -10, -50).unwrap();
         let mut pix = textured_pix(&jag);

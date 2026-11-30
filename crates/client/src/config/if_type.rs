@@ -6,6 +6,7 @@
 use std::sync::{Mutex, OnceLock};
 
 use crate::config::Cache;
+use crate::dash3d::model::RenderModel;
 use crate::dash3d::{AnimFrame, ClientPlayer, Model};
 use crate::datastruct::LruCache;
 use crate::io::{JagFile, Packet};
@@ -14,8 +15,8 @@ use crate::render::budget::{ByteBudget, RenderLimit};
 // Process-wide by design: an LRU of decoded, immutable models shared by
 // every client (the TS `IfType.modelCache` static). Cache bookkeeping, not
 // per-client draw state; eviction is LRU so clients only contend on the lock.
-fn model_cache() -> &'static Mutex<LruCache<Model>> {
-    static CACHE: OnceLock<Mutex<LruCache<Model>>> = OnceLock::new();
+fn model_cache() -> &'static Mutex<LruCache<RenderModel>> {
+    static CACHE: OnceLock<Mutex<LruCache<RenderModel>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(LruCache::new(30)))
 }
 
@@ -598,7 +599,7 @@ impl IfType {
         {
             let mut model_cache = model_cache().lock().unwrap();
             if let Some(model) = model_cache.find(key) {
-                return Some(model.clone());
+                return Some(model.as_ref().clone());
             }
         }
 
@@ -623,7 +624,7 @@ impl IfType {
         };
 
         if let Some(model) = &model {
-            model_cache().lock().unwrap().put(model.clone(), key);
+            model_cache().lock().unwrap().put(model.clone().into(), key);
         }
         model
     }
@@ -634,7 +635,7 @@ impl IfType {
         r#type: i32,
         id: i32,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         let key = ((r#type as i64) << 16) + id as i64;
         {
             let mut model_cache = model_cache().lock().unwrap();
@@ -685,7 +686,7 @@ impl IfType {
         let mut model_cache = model_cache().lock().unwrap();
         model_cache.clear();
         if r#type != 4 {
-            model_cache.put(model, ((r#type as i64) << 16) + id as i64);
+            model_cache.put(model.into(), ((r#type as i64) << 16) + id as i64);
         }
     }
 }
@@ -744,7 +745,7 @@ impl IfTypeView<'_> {
         secondary: i32,
         active: bool,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         let Some(base) = IfType::try_get_model_for_render(
             cache,
             local_player,

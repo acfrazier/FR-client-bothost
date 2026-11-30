@@ -2927,13 +2927,9 @@ impl Renderer {
                             active,
                             budget,
                         ),
-                        None => Ok(child.get_temp_model(
-                            &client.cache,
-                            local_player,
-                            primary,
-                            secondary,
-                            active,
-                        )),
+                        None => Ok(child
+                            .get_temp_model(&client.cache, local_player, primary, secondary, active)
+                            .map(Into::into)),
                     };
                     let model_result = if model_anim == -1 {
                         get_model(-1, -1)

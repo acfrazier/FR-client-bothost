@@ -1,6 +1,7 @@
 // Port of `~/experiments/Server/webclient/src/dash3d/ClientNpc.ts`.
 use crate::config::Cache;
 use crate::dash3d::client_entity::ClientEntity;
+use crate::dash3d::model::RenderModel;
 use crate::dash3d::{AnimFrame, Model};
 use crate::render::budget::{ByteBudget, RenderLimit};
 
@@ -96,7 +97,7 @@ impl ClientNpc {
         cache: &Cache,
         _loop_cycle: i32,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         let Some(npc_id) = self.r#type else {
             return Ok(None);
         };
@@ -149,7 +150,7 @@ impl ClientNpc {
         &mut self,
         cache: &Cache,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         let Some(npc_id) = self.r#type else {
             return Ok(None);
         };

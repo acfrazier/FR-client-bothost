@@ -388,7 +388,7 @@ fn make_scene(booth_tile_x: i32, include_wall: bool, include_booth: bool) -> Sce
             0,
             wall_tile,
             z_tile,
-            Some(SceneModel::Model(wall)),
+            Some(SceneModel::Model(wall.into())),
             None,
         )
         .expect("unscoped scene wall stays within its render budget");
@@ -397,7 +397,7 @@ fn make_scene(booth_tile_x: i32, include_wall: bool, include_booth: bool) -> Sce
         let sprite_index = world.last_sprite_index().expect("booth sprite");
         let mut booth = prep_model(BOOTH_MODEL, LocAngle::EAST);
         paint_flat(&mut booth, BOOTH_RED);
-        rw.set_sprite_model(&world, sprite_index, Some(SceneModel::Model(booth)))
+        rw.set_sprite_model(&world, sprite_index, Some(SceneModel::Model(booth.into())))
             .expect("unscoped scene booth stays within its render budget");
     }
     rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
@@ -1409,9 +1409,9 @@ fn sharelight_wall_run_cpu_vs_gpu_diagnostic() {
         .expect("booth");
     paint_flat(&mut booth, BOOTH_RED);
     let mut rw = RenderWorld::new();
-    rw.set_wall_model(&world, 0, 2, 2, Some(SceneModel::Model(wall)), None)
+    rw.set_wall_model(&world, 0, 2, 2, Some(SceneModel::Model(wall.into())), None)
         .expect("unscoped south wall stays within its render budget");
-    rw.set_sprite_model(&world, sprite_index, Some(SceneModel::Model(booth)))
+    rw.set_sprite_model(&world, sprite_index, Some(SceneModel::Model(booth.into())))
         .expect("unscoped booth sprite stays within its render budget");
     rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
         .unwrap();
@@ -1488,7 +1488,7 @@ fn make_same_tile_west(include_wall: bool, include_booth: bool) -> Scene {
             0,
             tile_x,
             tile_z,
-            Some(SceneModel::Model(wall)),
+            Some(SceneModel::Model(wall.into())),
             None,
         )
         .expect("unscoped west wall stays within its render budget");
@@ -1497,7 +1497,7 @@ fn make_same_tile_west(include_wall: bool, include_booth: bool) -> Scene {
         let sprite_index = world.last_sprite_index().expect("booth sprite");
         let mut booth = prep_model(BOOTH_MODEL, LocAngle::EAST);
         paint_flat(&mut booth, BOOTH_RED);
-        rw.set_sprite_model(&world, sprite_index, Some(SceneModel::Model(booth)))
+        rw.set_sprite_model(&world, sprite_index, Some(SceneModel::Model(booth.into())))
             .expect("unscoped booth sprite stays within its render budget");
     }
     rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
@@ -1672,7 +1672,9 @@ fn embedded_decor_scene() -> Scene {
         0,
         tile_x,
         tile_z,
-        Some(SceneModel::Model(flat_quad(64, -10, -230, 0, WALL_GREEN))),
+        Some(SceneModel::Model(
+            flat_quad(64, -10, -230, 0, WALL_GREEN).into(),
+        )),
         None,
     )
     .expect("unscoped embedded wall stays within its render budget");
@@ -1682,7 +1684,7 @@ fn embedded_decor_scene() -> Scene {
             0,
             tile_x,
             tile_z,
-            SceneModel::Model(flat_quad(48, -10, -230, 16, BOOTH_RED)),
+            SceneModel::Model(flat_quad(48, -10, -230, 16, BOOTH_RED).into()),
         )
         .expect("unscoped embedded decor stays within its render budget");
     }

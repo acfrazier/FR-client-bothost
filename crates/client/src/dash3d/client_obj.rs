@@ -1,5 +1,6 @@
 // Port of `~/experiments/Server/webclient/src/dash3d/ClientObj.ts`.
 use crate::config::Cache;
+use crate::dash3d::model::RenderModel;
 use crate::dash3d::Model;
 use crate::datastruct::linkable::{LinkableTrait, Links};
 use crate::render::budget::{ByteBudget, RenderLimit};
@@ -31,7 +32,7 @@ impl ClientObj {
         &self,
         cache: &Cache,
         budget: &ByteBudget,
-    ) -> Result<Option<Model>, RenderLimit> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         cache
             .obj(self.id as usize)
             .try_get_model_lit_for_render(cache, self.count, budget)

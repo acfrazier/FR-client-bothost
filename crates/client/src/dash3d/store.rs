@@ -3,7 +3,7 @@
 //! The per-process LRUs (`config::obj_type`'s `model_cache`/`sprite_cache`,
 //! `config::loc_type`'s `mc1`/`mc2`, ...) cache *transformed* products keyed
 //! by obj/typecode. This store sits one level down, at the raw-decode
-//! boundary: model id → `Arc<Model>`, sprite id → `Arc<Pix32>`, bounded by an
+//! boundary: model id → `Arc<RenderModel>`, sprite id → `Arc<Pix32>`, bounded by an
 //! LRU (dropping the store's `Arc` frees the geometry once no renderer holds
 //! a clone — the refcount bound). `Model::load` serves from it, so two
 //! renderers that resolve the same model id decode once and share the same
@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::dash3d::model::Model;
+use crate::dash3d::model::{Model, RenderModel};
 use crate::datastruct::linkable::{LinkableTrait, Links};
 use crate::datastruct::LruCache;
 use crate::graphics::Pix32;
@@ -68,7 +68,7 @@ pub fn render_test_shared_store_layout(
     }
     for id in 0..MODEL_CAPACITY {
         store.models.put(
-            SharedModel::new(Arc::new(Model::default())),
+            SharedModel::new(Arc::new(RenderModel::default())),
             i64::try_from(id).ok()?,
         );
     }
@@ -115,12 +115,12 @@ pub fn render_test_shared_store_layout(
 /// bookkeeping needs (the payload inside the `Arc` is immutable, so the
 /// links cannot ride inside it the way `Model`'s own `Links` does).
 struct SharedModel {
-    model: Arc<Model>,
+    model: Arc<RenderModel>,
     links: Links,
 }
 
 impl SharedModel {
-    fn new(model: Arc<Model>) -> Self {
+    fn new(model: Arc<RenderModel>) -> Self {
         SharedModel {
             model,
             links: Links::new(0),
@@ -137,7 +137,7 @@ impl LinkableTrait for SharedModel {
     }
     fn sentinel() -> Self {
         SharedModel {
-            model: Arc::new(Model::default()),
+            model: Arc::new(RenderModel::default()),
             links: Links::new(0),
         }
     }
@@ -236,7 +236,10 @@ impl ModelStore {
 
     /// Visit allocated model nodes, including sentinels, without mutating the
     /// LRU order or allocating.
-    pub(crate) fn for_each_model_node(&self, mut visit: impl FnMut(usize, &Arc<Model>, bool)) {
+    pub(crate) fn for_each_model_node(
+        &self,
+        mut visit: impl FnMut(usize, &Arc<RenderModel>, bool),
+    ) {
         self.models.for_each_allocated_node(|id, node| {
             visit(id, &node.model, is_sentinel(id, node.links()))
         });
@@ -254,28 +257,33 @@ impl ModelStore {
     /// decoded from the packed source on the first request only; every
     /// later request (from any renderer) gets the same `Arc` without
     /// re-decoding.
-    pub fn model(&mut self, id: i32) -> Option<Arc<Model>> {
+    pub fn model(&mut self, id: i32) -> Option<Arc<RenderModel>> {
         if let Some(shared) = self.find_model(id) {
             return Some(shared);
         }
         let model = Model::load_raw(id)?;
-        Some(self.publish_model(id, model))
+        Some(self.publish_model(id, model.into()))
     }
 
     /// LRU lookup for a decoded model (moves the node to the MRU end).
-    pub(crate) fn find_model(&mut self, id: i32) -> Option<Arc<Model>> {
+    pub(crate) fn find_model(&mut self, id: i32) -> Option<Arc<RenderModel>> {
         self.models.find(id as i64).map(|node| node.model.clone())
     }
 
     /// Publish a decoded model under its id and count the decode (the
     /// "loaded once" evidence the sharing tests assert on).
-    pub(crate) fn publish_model(&mut self, id: i32, model: Model) -> Arc<Model> {
+    pub(crate) fn publish_model(&mut self, id: i32, model: RenderModel) -> Arc<RenderModel> {
         MODEL_DECODES.fetch_add(1, Ordering::Relaxed);
         let shared = Arc::new(model);
         let key = id as i64;
         *self.load_counts.entry(key).or_insert(0) += 1;
         self.models.put(SharedModel::new(shared.clone()), key);
         shared
+    }
+
+    pub(crate) fn replace_model(&mut self, id: i32, model: Arc<RenderModel>) {
+        self.models.remove(i64::from(id));
+        self.models.put(SharedModel::new(model), i64::from(id));
     }
 
     /// Drop the decoded model for `id` (`Model::unload` makes the next
