@@ -1610,18 +1610,20 @@ fn same_tile_west_wall_occludes_booth() {
 }
 
 fn flat_quad(half_width: i32, top: i32, bottom: i32, z: i32, shade: i32) -> Model {
-    let mut model = Model::default();
-    model.num_points = 4;
-    model.point_x = Some(vec![-half_width, half_width, half_width, -half_width]);
-    model.point_y = Some(vec![top, top, bottom, bottom]);
-    model.point_z = Some(vec![z; 4]);
-    model.num_faces = 2;
-    model.face_vertex_a = Some(vec![0, 0]);
-    model.face_vertex_b = Some(vec![1, 2]);
-    model.face_vertex_c = Some(vec![2, 3]);
-    model.face_colour_a = Some(vec![shade; 2]);
-    model.face_colour_b = Some(vec![shade; 2]);
-    model.face_colour_c = Some(vec![shade; 2]);
+    let mut model = Model {
+        num_points: 4,
+        point_x: Some(vec![-half_width, half_width, half_width, -half_width]),
+        point_y: Some(vec![top, top, bottom, bottom]),
+        point_z: Some(vec![z; 4]),
+        num_faces: 2,
+        face_vertex_a: Some(vec![0, 0]),
+        face_vertex_b: Some(vec![1, 2]),
+        face_vertex_c: Some(vec![2, 3]),
+        face_colour_a: Some(vec![shade; 2]),
+        face_colour_b: Some(vec![shade; 2]),
+        face_colour_c: Some(vec![shade; 2]),
+        ..Model::default()
+    };
     model.calc_bounding_cylinder();
     model
 }

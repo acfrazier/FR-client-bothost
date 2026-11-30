@@ -1604,8 +1604,7 @@ mod tests {
         reserve_vec(&mut initial, 1, &mut charge, None).unwrap();
         assert_eq!(initial.capacity(), 8);
 
-        let mut values = Vec::<u8>::with_capacity(570);
-        values.resize(570, 0);
+        let mut values = vec![0u8; 570];
         reserve_vec(&mut values, 1, &mut charge, None).unwrap();
         assert_eq!(values.capacity(), 1024);
     }

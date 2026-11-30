@@ -88,24 +88,26 @@ fn flat_world() -> World {
 /// model textures (ids 7 and 12) — the multi-texture case. Each face maps
 /// the quad through texture-mapping vertices 0/1/2.
 fn textured_wall_model() -> client::dash3d::Model {
-    let mut model = client::dash3d::Model::default();
-    model.num_points = 4;
-    model.point_x = Some(vec![-60, 60, 60, -60]);
-    model.point_y = Some(vec![0, 0, -180, -180]);
-    model.point_z = Some(vec![0, 0, 0, 0]);
-    model.num_faces = 2;
-    model.face_vertex_a = Some(vec![0, 0]);
-    model.face_vertex_b = Some(vec![1, 2]);
-    model.face_vertex_c = Some(vec![2, 3]);
-    // `renderType & 0x3 == 2` = textured; `>> 2` = texture-vertex index 0.
-    model.face_render_type = Some(vec![2, 2]);
-    model.face_colour = Some(vec![TEXTURE_RED, TEXTURE_BLUE]);
-    model.face_colour_a = Some(vec![TEX_SHADE, TEX_SHADE]);
-    model.face_colour_b = Some(vec![TEX_SHADE, TEX_SHADE]);
-    model.face_colour_c = Some(vec![TEX_SHADE, TEX_SHADE]);
-    model.face_texture_p = Some(vec![0, 0]);
-    model.face_texture_m = Some(vec![1, 1]);
-    model.face_texture_n = Some(vec![2, 2]);
+    let mut model = client::dash3d::Model {
+        num_points: 4,
+        point_x: Some(vec![-60, 60, 60, -60]),
+        point_y: Some(vec![0, 0, -180, -180]),
+        point_z: Some(vec![0, 0, 0, 0]),
+        num_faces: 2,
+        face_vertex_a: Some(vec![0, 0]),
+        face_vertex_b: Some(vec![1, 2]),
+        face_vertex_c: Some(vec![2, 3]),
+        // `renderType & 0x3 == 2` = textured; `>> 2` = texture-vertex index 0.
+        face_render_type: Some(vec![2, 2]),
+        face_colour: Some(vec![TEXTURE_RED, TEXTURE_BLUE]),
+        face_colour_a: Some(vec![TEX_SHADE, TEX_SHADE]),
+        face_colour_b: Some(vec![TEX_SHADE, TEX_SHADE]),
+        face_colour_c: Some(vec![TEX_SHADE, TEX_SHADE]),
+        face_texture_p: Some(vec![0, 0]),
+        face_texture_m: Some(vec![1, 1]),
+        face_texture_n: Some(vec![2, 2]),
+        ..client::dash3d::Model::default()
+    };
     model.calc_bounding_cylinder();
     model
 }
@@ -203,23 +205,25 @@ fn address_probe_model(texture: i32, vertical_wrap_probe: bool) -> client::dash3
         points_y.extend([90, 90, -270]);
     }
     points_z.extend([0; 3]);
-    let mut model = client::dash3d::Model::default();
-    model.num_points = 7;
-    model.point_x = Some(points_x);
-    model.point_y = Some(points_y);
-    model.point_z = Some(points_z);
-    model.num_faces = 2;
-    model.face_vertex_a = Some(vec![0, 0]);
-    model.face_vertex_b = Some(vec![1, 2]);
-    model.face_vertex_c = Some(vec![2, 3]);
-    model.face_render_type = Some(vec![2, 2]);
-    model.face_colour = Some(vec![texture, texture]);
-    model.face_colour_a = Some(vec![TEX_SHADE, TEX_SHADE]);
-    model.face_colour_b = Some(vec![TEX_SHADE, TEX_SHADE]);
-    model.face_colour_c = Some(vec![TEX_SHADE, TEX_SHADE]);
-    model.face_texture_p = Some(vec![4]);
-    model.face_texture_m = Some(vec![5]);
-    model.face_texture_n = Some(vec![6]);
+    let mut model = client::dash3d::Model {
+        num_points: 7,
+        point_x: Some(points_x),
+        point_y: Some(points_y),
+        point_z: Some(points_z),
+        num_faces: 2,
+        face_vertex_a: Some(vec![0, 0]),
+        face_vertex_b: Some(vec![1, 2]),
+        face_vertex_c: Some(vec![2, 3]),
+        face_render_type: Some(vec![2, 2]),
+        face_colour: Some(vec![texture, texture]),
+        face_colour_a: Some(vec![TEX_SHADE, TEX_SHADE]),
+        face_colour_b: Some(vec![TEX_SHADE, TEX_SHADE]),
+        face_colour_c: Some(vec![TEX_SHADE, TEX_SHADE]),
+        face_texture_p: Some(vec![4]),
+        face_texture_m: Some(vec![5]),
+        face_texture_n: Some(vec![6]),
+        ..client::dash3d::Model::default()
+    };
     model.calc_bounding_cylinder();
     model
 }
@@ -583,18 +587,20 @@ fn wall_face_crossing_the_near_plane_still_emits() {
     let mut world = flat_world();
     world.set_wall(0, 1, 2, 2000, 8, 0, 0, 0, 0, 0, 0, 0);
     let mut rw = RenderWorld::new();
-    let mut model = client::dash3d::Model::default();
-    model.num_points = 4;
-    model.point_x = Some(vec![-60, 60, 60, -60]);
-    model.point_y = Some(vec![0, 0, -180, -180]);
-    model.point_z = Some(vec![0, 0, 0, 0]);
-    model.num_faces = 2;
-    model.face_vertex_a = Some(vec![0, 0]);
-    model.face_vertex_b = Some(vec![1, 2]);
-    model.face_vertex_c = Some(vec![2, 3]);
-    model.face_colour_a = Some(vec![SHADE, SHADE]);
-    model.face_colour_b = Some(vec![SHADE, SHADE]);
-    model.face_colour_c = Some(vec![SHADE, SHADE]);
+    let mut model = client::dash3d::Model {
+        num_points: 4,
+        point_x: Some(vec![-60, 60, 60, -60]),
+        point_y: Some(vec![0, 0, -180, -180]),
+        point_z: Some(vec![0, 0, 0, 0]),
+        num_faces: 2,
+        face_vertex_a: Some(vec![0, 0]),
+        face_vertex_b: Some(vec![1, 2]),
+        face_vertex_c: Some(vec![2, 3]),
+        face_colour_a: Some(vec![SHADE, SHADE]),
+        face_colour_b: Some(vec![SHADE, SHADE]),
+        face_colour_c: Some(vec![SHADE, SHADE]),
+        ..client::dash3d::Model::default()
+    };
     model.calc_bounding_cylinder();
     rw.set_wall_model(&world, 0, 1, 2, Some(SceneModel::Model(model.into())), None)
         .expect("unscoped near-plane wall stays within its render budget");
@@ -645,18 +651,20 @@ fn gpu_gouraud_face_shades_like_the_colour_table() {
         return;
     };
     // A one-face gouraud wall with a known 16-bit shade.
-    let mut model = client::dash3d::Model::default();
-    model.num_points = 4;
-    model.point_x = Some(vec![-60, 60, 60, -60]);
-    model.point_y = Some(vec![0, 0, -180, -180]);
-    model.point_z = Some(vec![0, 0, 0, 0]);
-    model.num_faces = 2;
-    model.face_vertex_a = Some(vec![0, 0]);
-    model.face_vertex_b = Some(vec![1, 2]);
-    model.face_vertex_c = Some(vec![2, 3]);
-    model.face_colour_a = Some(vec![SHADE, SHADE]);
-    model.face_colour_b = Some(vec![SHADE, SHADE]);
-    model.face_colour_c = Some(vec![SHADE, SHADE]);
+    let mut model = client::dash3d::Model {
+        num_points: 4,
+        point_x: Some(vec![-60, 60, 60, -60]),
+        point_y: Some(vec![0, 0, -180, -180]),
+        point_z: Some(vec![0, 0, 0, 0]),
+        num_faces: 2,
+        face_vertex_a: Some(vec![0, 0]),
+        face_vertex_b: Some(vec![1, 2]),
+        face_vertex_c: Some(vec![2, 3]),
+        face_colour_a: Some(vec![SHADE, SHADE]),
+        face_colour_b: Some(vec![SHADE, SHADE]),
+        face_colour_c: Some(vec![SHADE, SHADE]),
+        ..client::dash3d::Model::default()
+    };
     model.calc_bounding_cylinder();
 
     let mut world = flat_world();

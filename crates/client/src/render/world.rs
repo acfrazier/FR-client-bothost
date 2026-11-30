@@ -7127,13 +7127,15 @@ mod compact_vertex_tests {
 
     #[test]
     fn rejected_textured_face_does_not_append_a_partial_triangle() {
-        let mut model = Model::default();
-        model.num_faces = 1;
-        model.face_colour_a = Some(vec![1]);
-        model.face_colour_b = Some(vec![2]);
-        model.face_colour_c = Some(vec![3]);
-        model.face_render_type = Some(vec![2]);
-        model.face_colour = Some(vec![7]);
+        let model = Model {
+            num_faces: 1,
+            face_colour_a: Some(vec![1]),
+            face_colour_b: Some(vec![2]),
+            face_colour_c: Some(vec![3]),
+            face_render_type: Some(vec![2]),
+            face_colour: Some(vec![7]),
+            ..Model::default()
+        };
 
         let original = [
             GpuVertex::new(1, 2, 100, 11, 255).unwrap(),
@@ -7306,16 +7308,18 @@ mod fill_java_order_tests {
     }
 
     fn ns_box_model() -> Model {
-        let mut model = Model::default();
-        model.num_points = 8;
-        model.point_x = Some(vec![-128, 128, 128, -128, -128, 128, 128, -128]);
-        model.point_y = Some(vec![0, 0, -200, -200, 0, 0, -200, -200]);
-        model.point_z = Some(vec![-128, -128, -128, -128, 128, 128, 128, 128]);
-        model.num_faces = 4;
-        model.face_vertex_a = Some(vec![0, 0, 4, 4]);
-        model.face_vertex_b = Some(vec![1, 2, 6, 7]);
-        model.face_vertex_c = Some(vec![2, 3, 5, 6]);
-        model.face_colour = Some(vec![SOUTH_SHADE, SOUTH_SHADE, NORTH_SHADE, NORTH_SHADE]);
+        let mut model = Model {
+            num_points: 8,
+            point_x: Some(vec![-128, 128, 128, -128, -128, 128, 128, -128]),
+            point_y: Some(vec![0, 0, -200, -200, 0, 0, -200, -200]),
+            point_z: Some(vec![-128, -128, -128, -128, 128, 128, 128, 128]),
+            num_faces: 4,
+            face_vertex_a: Some(vec![0, 0, 4, 4]),
+            face_vertex_b: Some(vec![1, 2, 6, 7]),
+            face_vertex_c: Some(vec![2, 3, 5, 6]),
+            face_colour: Some(vec![SOUTH_SHADE, SOUTH_SHADE, NORTH_SHADE, NORTH_SHADE]),
+            ..Model::default()
+        };
         model.calculate_normals(64, 768, -50, -10, -50, false);
         model.face_colour_a = Some(vec![SOUTH_SHADE, SOUTH_SHADE, NORTH_SHADE, NORTH_SHADE]);
         model.face_colour_b = Some(vec![SOUTH_SHADE, SOUTH_SHADE, NORTH_SHADE, NORTH_SHADE]);
@@ -7324,18 +7328,20 @@ mod fill_java_order_tests {
     }
 
     fn corner_wall_model() -> Model {
-        let mut model = Model::default();
-        model.num_points = 4;
-        model.point_x = Some(vec![-60, 60, 60, -60]);
-        model.point_y = Some(vec![0, 0, -180, -180]);
-        model.point_z = Some(vec![0, 0, 0, 0]);
-        model.num_faces = 2;
-        model.face_vertex_a = Some(vec![0, 0]);
-        model.face_vertex_b = Some(vec![1, 2]);
-        model.face_vertex_c = Some(vec![2, 3]);
-        model.face_colour_a = Some(vec![WALL_SHADE, WALL_SHADE]);
-        model.face_colour_b = Some(vec![WALL_SHADE, WALL_SHADE]);
-        model.face_colour_c = Some(vec![WALL_SHADE, WALL_SHADE]);
+        let mut model = Model {
+            num_points: 4,
+            point_x: Some(vec![-60, 60, 60, -60]),
+            point_y: Some(vec![0, 0, -180, -180]),
+            point_z: Some(vec![0, 0, 0, 0]),
+            num_faces: 2,
+            face_vertex_a: Some(vec![0, 0]),
+            face_vertex_b: Some(vec![1, 2]),
+            face_vertex_c: Some(vec![2, 3]),
+            face_colour_a: Some(vec![WALL_SHADE, WALL_SHADE]),
+            face_colour_b: Some(vec![WALL_SHADE, WALL_SHADE]),
+            face_colour_c: Some(vec![WALL_SHADE, WALL_SHADE]),
+            ..Model::default()
+        };
         model.calc_bounding_cylinder();
         model
     }
@@ -7900,13 +7906,12 @@ mod budget_capture_tests {
         let _scope = budget.scope();
         let mut mesh = SceneMesh::default();
         mesh.prepare_budget().unwrap();
-        let source = {
-            let mut model = Model::default();
-            model.num_points = 3;
-            model.point_x = Some(vec![0, 64, 0]);
-            model.point_y = Some(vec![0, 0, 64]);
-            model.point_z = Some(vec![128, 128, 128]);
-            model
+        let source = Model {
+            num_points: 3,
+            point_x: Some(vec![0, 64, 0]),
+            point_y: Some(vec![0, 0, 64]),
+            point_z: Some(vec![128, 128, 128]),
+            ..Model::default()
         };
         let source_storage = source.point_x.as_ref().unwrap().as_ptr();
         let mesh_storage = mesh.vertices.as_ptr();
@@ -8100,19 +8105,21 @@ mod budget_capture_tests {
         pix.capture = Some(mesh);
         // Front-facing one-face model (a=0, b=2, c=1) on the ground plane;
         // num_t writes the view-space coordinates the capture reads.
-        let mut model = Model::default();
-        model.num_points = 3;
-        model.point_x = Some(vec![-50, 50, 50]);
-        model.point_y = Some(vec![-50, -50, 50]);
-        model.point_z = Some(vec![0, 0, 0]);
-        model.num_faces = 1;
-        model.num_t = 1;
-        model.face_vertex_a = Some(vec![0]);
-        model.face_vertex_b = Some(vec![2]);
-        model.face_vertex_c = Some(vec![1]);
-        model.face_colour_a = Some(vec![SHADE]);
-        model.face_colour_b = Some(vec![SHADE]);
-        model.face_colour_c = Some(vec![SHADE]);
+        let mut model = Model {
+            num_points: 3,
+            point_x: Some(vec![-50, 50, 50]),
+            point_y: Some(vec![-50, -50, 50]),
+            point_z: Some(vec![0, 0, 0]),
+            num_faces: 1,
+            num_t: 1,
+            face_vertex_a: Some(vec![0]),
+            face_vertex_b: Some(vec![2]),
+            face_vertex_c: Some(vec![1]),
+            face_colour_a: Some(vec![SHADE]),
+            face_colour_b: Some(vec![SHADE]),
+            face_colour_c: Some(vec![SHADE]),
+            ..Model::default()
+        };
         model.calc_bounding_cylinder();
         let mut map = PixMap::new(512, 334);
         let mut surface = Pix2D::with_pixels(&mut map.pixels, map.width, map.height);

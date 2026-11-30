@@ -63,18 +63,20 @@ fn flat_world() -> World {
 
 /// Vertical south-facing wall quad (X/Y at z=0), shaded WALL_SHADE.
 fn south_wall_model() -> client::dash3d::Model {
-    let mut model = client::dash3d::Model::default();
-    model.num_points = 4;
-    model.point_x = Some(vec![-60, 60, 60, -60]);
-    model.point_y = Some(vec![0, 0, -180, -180]);
-    model.point_z = Some(vec![0, 0, 0, 0]);
-    model.num_faces = 2;
-    model.face_vertex_a = Some(vec![0, 0]);
-    model.face_vertex_b = Some(vec![1, 2]);
-    model.face_vertex_c = Some(vec![2, 3]);
-    model.face_colour_a = Some(vec![WALL_SHADE, WALL_SHADE]);
-    model.face_colour_b = Some(vec![WALL_SHADE, WALL_SHADE]);
-    model.face_colour_c = Some(vec![WALL_SHADE, WALL_SHADE]);
+    let mut model = client::dash3d::Model {
+        num_points: 4,
+        point_x: Some(vec![-60, 60, 60, -60]),
+        point_y: Some(vec![0, 0, -180, -180]),
+        point_z: Some(vec![0, 0, 0, 0]),
+        num_faces: 2,
+        face_vertex_a: Some(vec![0, 0]),
+        face_vertex_b: Some(vec![1, 2]),
+        face_vertex_c: Some(vec![2, 3]),
+        face_colour_a: Some(vec![WALL_SHADE, WALL_SHADE]),
+        face_colour_b: Some(vec![WALL_SHADE, WALL_SHADE]),
+        face_colour_c: Some(vec![WALL_SHADE, WALL_SHADE]),
+        ..client::dash3d::Model::default()
+    };
     model.calc_bounding_cylinder();
     model
 }
@@ -163,24 +165,26 @@ fn scene_mesh_builds_ground_and_wall_triangles() {
 /// out-of-range texture ids (60, past the 50-texture range, and -1): the
 /// GPU emitter must clamp the ids (49 and 0) and still emit the faces.
 fn out_of_range_texture_wall_model() -> client::dash3d::Model {
-    let mut model = client::dash3d::Model::default();
-    model.num_points = 4;
-    model.point_x = Some(vec![-60, 60, 60, -60]);
-    model.point_y = Some(vec![0, 0, -180, -180]);
-    model.point_z = Some(vec![0, 0, 0, 0]);
-    model.num_faces = 2;
-    model.face_vertex_a = Some(vec![0, 0]);
-    model.face_vertex_b = Some(vec![1, 2]);
-    model.face_vertex_c = Some(vec![2, 3]);
-    // `renderType & 0x3 == 2` = textured; `>> 2` = texture-vertex index 0.
-    model.face_render_type = Some(vec![2, 2]);
-    model.face_colour = Some(vec![60, -1]);
-    model.face_colour_a = Some(vec![WALL_SHADE, WALL_SHADE]);
-    model.face_colour_b = Some(vec![WALL_SHADE, WALL_SHADE]);
-    model.face_colour_c = Some(vec![WALL_SHADE, WALL_SHADE]);
-    model.face_texture_p = Some(vec![0, 0]);
-    model.face_texture_m = Some(vec![1, 1]);
-    model.face_texture_n = Some(vec![2, 2]);
+    let mut model = client::dash3d::Model {
+        num_points: 4,
+        point_x: Some(vec![-60, 60, 60, -60]),
+        point_y: Some(vec![0, 0, -180, -180]),
+        point_z: Some(vec![0, 0, 0, 0]),
+        num_faces: 2,
+        face_vertex_a: Some(vec![0, 0]),
+        face_vertex_b: Some(vec![1, 2]),
+        face_vertex_c: Some(vec![2, 3]),
+        // `renderType & 0x3 == 2` = textured; `>> 2` = texture-vertex index 0.
+        face_render_type: Some(vec![2, 2]),
+        face_colour: Some(vec![60, -1]),
+        face_colour_a: Some(vec![WALL_SHADE, WALL_SHADE]),
+        face_colour_b: Some(vec![WALL_SHADE, WALL_SHADE]),
+        face_colour_c: Some(vec![WALL_SHADE, WALL_SHADE]),
+        face_texture_p: Some(vec![0, 0]),
+        face_texture_m: Some(vec![1, 1]),
+        face_texture_n: Some(vec![2, 2]),
+        ..client::dash3d::Model::default()
+    };
     model.calc_bounding_cylinder();
     model
 }
@@ -609,18 +613,20 @@ fn hsl_to_rgb_matches_colour_table() {
 /// RuneLite's GPU plugin never replaces clickboxes, and the CPU path only
 /// AABB-pretests then requires the projected face to contain the mouse.
 fn angled_door_model() -> client::dash3d::Model {
-    let mut model = client::dash3d::Model::default();
-    model.num_points = 4;
-    model.point_x = Some(vec![-64, 64, 64, -64]);
-    model.point_y = Some(vec![0, 0, -180, -180]);
-    model.point_z = Some(vec![0, 0, 0, 0]);
-    model.num_faces = 2;
-    model.face_vertex_a = Some(vec![0, 0]);
-    model.face_vertex_b = Some(vec![1, 2]);
-    model.face_vertex_c = Some(vec![2, 3]);
-    model.face_colour_a = Some(vec![WALL_SHADE, WALL_SHADE]);
-    model.face_colour_b = Some(vec![WALL_SHADE, WALL_SHADE]);
-    model.face_colour_c = Some(vec![WALL_SHADE, WALL_SHADE]);
+    let mut model = client::dash3d::Model {
+        num_points: 4,
+        point_x: Some(vec![-64, 64, 64, -64]),
+        point_y: Some(vec![0, 0, -180, -180]),
+        point_z: Some(vec![0, 0, 0, 0]),
+        num_faces: 2,
+        face_vertex_a: Some(vec![0, 0]),
+        face_vertex_b: Some(vec![1, 2]),
+        face_vertex_c: Some(vec![2, 3]),
+        face_colour_a: Some(vec![WALL_SHADE, WALL_SHADE]),
+        face_colour_b: Some(vec![WALL_SHADE, WALL_SHADE]),
+        face_colour_c: Some(vec![WALL_SHADE, WALL_SHADE]),
+        ..client::dash3d::Model::default()
+    };
     model.calc_bounding_cylinder();
     model
 }

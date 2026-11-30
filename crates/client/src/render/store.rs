@@ -1224,8 +1224,10 @@ mod tests {
         reset_render_model_index();
         forget_dead_render_sprites();
 
-        let mut model = Model::default();
-        model.point_x = Some(Vec::with_capacity(8));
+        let model = Model {
+            point_x: Some(Vec::with_capacity(8)),
+            ..Model::default()
+        };
         let retained_vector_bytes =
             model.point_x.as_ref().unwrap().capacity() * std::mem::size_of::<i32>();
         let budget = ByteBudget::new(

@@ -167,24 +167,26 @@ fn offline_fountain_views() {
 }
 
 fn textured_triangle(x: [i32; 3], y: [i32; 3], z: [i32; 3], shades: [i32; 3]) -> Model {
-    let mut model = Model::default();
-    model.num_points = 3;
-    model.point_x = Some(x.to_vec());
-    model.point_y = Some(y.to_vec());
-    model.point_z = Some(z.to_vec());
-    model.num_faces = 1;
-    model.num_t = 1;
-    model.face_vertex_a = Some(vec![0]);
-    model.face_vertex_b = Some(vec![1]);
-    model.face_vertex_c = Some(vec![2]);
-    model.face_render_type = Some(vec![2]);
-    model.face_colour = Some(vec![24]);
-    model.face_colour_a = Some(vec![shades[0]]);
-    model.face_colour_b = Some(vec![shades[1]]);
-    model.face_colour_c = Some(vec![shades[2]]);
-    model.face_texture_p = Some(vec![0]);
-    model.face_texture_m = Some(vec![1]);
-    model.face_texture_n = Some(vec![2]);
+    let mut model = Model {
+        num_points: 3,
+        point_x: Some(x.to_vec()),
+        point_y: Some(y.to_vec()),
+        point_z: Some(z.to_vec()),
+        num_faces: 1,
+        num_t: 1,
+        face_vertex_a: Some(vec![0]),
+        face_vertex_b: Some(vec![1]),
+        face_vertex_c: Some(vec![2]),
+        face_render_type: Some(vec![2]),
+        face_colour: Some(vec![24]),
+        face_colour_a: Some(vec![shades[0]]),
+        face_colour_b: Some(vec![shades[1]]),
+        face_colour_c: Some(vec![shades[2]]),
+        face_texture_p: Some(vec![0]),
+        face_texture_m: Some(vec![1]),
+        face_texture_n: Some(vec![2]),
+        ..Model::default()
+    };
     model.calc_bounding_cylinder();
     model
 }
