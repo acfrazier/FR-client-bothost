@@ -3,6 +3,9 @@
 //! Fixtures come from `crates/client/tests/fixtures/revision_289/manifest.json`
 //! (independently derived oracles). Production paths only — no parallel decoder.
 
+#[path = "common/isolation.rs"]
+mod isolation;
+
 use client::client::{Client, ClientConfig, ClientNpc, ClientPlayer, ClientRevision};
 use client::config::{IfType, IfTypeMut};
 use client::io::{ClientStream, Isaac, Packet, ServerProt, ServerProt289};
@@ -12,34 +15,20 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-fn empty_cache_dir() -> String {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    std::env::temp_dir()
-        .join(format!(
-            "r289-stage2-empty-cache-{}-{stamp}",
-            std::process::id()
-        ))
-        .display()
-        .to_string()
-}
+use std::time::Duration;
 
 fn cfg() -> ClientConfig {
     ClientConfig {
         host: "127.0.0.1".into(),
         port: 43594,
-        cache_dir: empty_cache_dir(),
+        cache_dir: String::new(),
         members: true,
         lowmem: false,
     }
 }
 
-fn client_289() -> Client {
-    let mut c = Client::new_with_revision(cfg(), ClientRevision::R289);
+fn client_289() -> isolation::IsolatedClient {
+    let mut c = isolation::IsolatedClient::with_revision(cfg(), ClientRevision::R289);
     c.ingame = true;
     c.ptype = -1;
     c
@@ -641,15 +630,16 @@ fn login_production_outer_frame_and_isaac_r289() {
         s.write_all(&[2, 0, 0]).unwrap(); // response 2
     });
 
-    let mut c = Client::new_with_revision(
+    let mut c = isolation::IsolatedClient::with_config(
         ClientConfig {
-            host: addr.ip().to_string(),
-            port: addr.port(),
-            cache_dir: "/tmp".into(),
+            host: String::new(),
+            port: 0,
+            cache_dir: String::new(),
             members: true,
             lowmem: false,
         },
         ClientRevision::R289,
+        Some(addr),
     );
     c.jag_checksum = [1, 2, 3, 4, 5, 6, 7, 8, 9];
     c.login("bob", "pw", false).unwrap();
@@ -701,8 +691,50 @@ fn login_production_outer_frame_and_isaac_r289() {
 }
 
 #[test]
+fn login_two_stage_response_6_keeps_java_strings_without_transport_error_r289() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut hdr = [0u8; 2];
+        s.read_exact(&mut hdr).unwrap();
+        assert_eq!(hdr[0], 14);
+        s.write_all(&[0u8; 9]).unwrap();
+        s.write_all(&[0, 0, 0, 0, 0, 0, 0, 1]).unwrap();
+        let mut frame_hdr = [0u8; 2];
+        s.read_exact(&mut frame_hdr).unwrap();
+        assert_eq!(frame_hdr[0], 16);
+        let mut payload = vec![0u8; frame_hdr[1] as usize];
+        s.read_exact(&mut payload).unwrap();
+        s.write_all(&[6]).unwrap();
+    });
+
+    let mut c = isolation::IsolatedClient::with_config(
+        ClientConfig {
+            host: String::new(),
+            port: 0,
+            cache_dir: String::new(),
+            members: true,
+            lowmem: false,
+        },
+        ClientRevision::R289,
+        Some(addr),
+    );
+    c.set_external_reconnect_owner(false);
+    let err = c.login("bob", "pw", false).unwrap_err();
+    server.join().unwrap();
+    assert_eq!(err.code, 6);
+    assert!(err.transport.is_none());
+    assert_eq!(err.mes1, "RuneScape has been updated!");
+    assert_eq!(err.mes2, "Please reload this page.");
+    assert_eq!(c.login_mes1, "RuneScape has been updated!");
+    assert_eq!(c.login_mes2, "Please reload this page.");
+    assert!(!c.ingame);
+}
+
+#[test]
 fn login_wrapper_p2_revision_274_default() {
-    let c = Client::new(cfg());
+    let c = isolation::IsolatedClient::with_default_config(cfg());
     assert_eq!(c.revision(), ClientRevision::R274);
     let mut loginout = Packet::alloc(1);
     loginout.p1(16);
@@ -727,15 +759,16 @@ fn lifecycle_attached_neq_ingame_neq_scene_ready() {
         let (_sock, _) = listener.accept().unwrap();
         done_s.wait();
     });
-    let mut c = Client::new_with_revision(
+    let mut c = isolation::IsolatedClient::with_config(
         ClientConfig {
-            host: addr.ip().to_string(),
-            port: addr.port(),
-            cache_dir: "/tmp".into(),
+            host: String::new(),
+            port: 0,
+            cache_dir: String::new(),
             members: true,
             lowmem: false,
         },
         ClientRevision::R289,
+        Some(addr),
     );
     c.ingame = false;
     c.scene_state = 0;
@@ -776,7 +809,7 @@ fn lifecycle_attached_neq_ingame_neq_scene_ready() {
         "PASS (c): scene_ready is scene_state==2 (check_scene success path)"
     );
     // Prove attach alone never sets it:
-    let cold = Client::new_with_revision(cfg(), ClientRevision::R289);
+    let cold = isolation::IsolatedClient::with_revision(cfg(), ClientRevision::R289);
     assert!(
         !cold.ingame && cold.scene_state != 2 && cold.stream.is_none(),
         "PASS (c): fresh client is neither attached, ingame, nor scene_ready"
@@ -1393,7 +1426,8 @@ fn cleanup_b_player_head_uses_transmog_and_malformed_frame_mutates_nothing_first
     c.psize = 2;
     let mut head = Packet::new(hex_bytes("0005"));
     c.handle_packet(ServerProt289::IF_SETPLAYERHEAD, &mut head);
-    assert_eq!(c.if_(5).unwrap().model1_id, 321);
+    // Java 289 client.java:3190 includes the transformed-NPC cache offset.
+    assert_eq!(c.if_(5).unwrap().model1_id, 305419896 + 321);
     let before = c.ifaces_mut[5].as_ref().unwrap().text.clone();
     c.psize = 3;
     let mut malformed = Packet::new(hex_bytes("000568"));
@@ -1617,15 +1651,16 @@ fn login_response_2_vs_15_distinct_on_r289() {
         s2.write_all(&[15]).unwrap();
     });
 
-    let mut c = Client::new_with_revision(
+    let mut c = isolation::IsolatedClient::with_config(
         ClientConfig {
-            host: addr.ip().to_string(),
-            port: addr.port(),
-            cache_dir: "/tmp".into(),
+            host: String::new(),
+            port: 0,
+            cache_dir: String::new(),
             members: true,
             lowmem: false,
         },
         ClientRevision::R289,
+        Some(addr),
     );
     // Dirty prior session state — response 2 must clear
     c.npc_count = 3;
@@ -1704,7 +1739,7 @@ fn untraced_opcode_still_fail_closed() {
 #[test]
 fn r274_path_untouched_by_289_opcodes() {
     // Default 274 client must still use ServerProt tables, not 289 ids.
-    let mut c = Client::new(cfg());
+    let mut c = isolation::IsolatedClient::with_default_config(cfg());
     c.ingame = true;
     c.ptype = -1;
     // 289 LOGOUT id 121 is not 274 LOGOUT (88) — must T1 on 274.
@@ -2000,9 +2035,9 @@ fn cleanup_f_tutorial_message_state_is_independent_of_interface_transitions() {
 }
 
 #[test]
-fn cleanup_f_tutorial_274_preserves_base_noop_input_and_message_behavior() {
+fn cleanup_f_tutorial_274_acknowledges_message_and_preserves_right_click_menu() {
     for button in [1, 2] {
-        let mut c = Client::new(cfg());
+        let mut c = isolation::IsolatedClient::with_default_config(cfg());
         c.ingame = true;
         c.tut_com_id = 123;
         tutorial_input_widget(&mut c);
@@ -2010,11 +2045,13 @@ fn cleanup_f_tutorial_274_preserves_base_noop_input_and_message_behavior() {
         c.psize = p.length() as i32;
         c.handle_packet(ServerProt::MESSAGE_GAME, &mut p);
         c.add_chat(0, "local legacy notice", "");
-        assert!(c.tut_com_message.is_none());
+        assert_eq!(c.tut_com_message.as_deref(), Some("local legacy notice"));
         tutorial_input_click(&mut c, button, 560, 210);
         if button == 1 {
-            assert_eq!(&c.out.data()[..c.out.pos], &[9, 0, 2]);
+            assert!(c.tut_com_message.is_none());
+            assert_eq!(c.out.pos, 0);
         } else {
+            assert_eq!(c.tut_com_message.as_deref(), Some("local legacy notice"));
             assert!(c.is_menu_open);
             assert_eq!(c.out.pos, 0);
         }

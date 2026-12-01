@@ -1,11 +1,15 @@
 // TYPE_MODEL: `NpcType::get_head`, `ObjType::get_model_unlit`, and the
 // `draw_interface` TYPE_MODEL arm (`IfType::get_temp_model` + `objRender`).
-// The /tmp cache has no packs, so `Client::new` falls back to
-// `Cache::default()` and `Model::load` of a missing id is None.
+// The `hud_client` fixture owns an empty cache and closed web origin, so
+// missing model IDs remain missing independently of the host.
+#[path = "common/isolation.rs"]
+mod isolation;
+
 use client::config::npc_type::NpcType;
 use client::config::obj_type::ObjType;
 use client::dash3d::Model;
 use client::render::Renderer;
+use isolation::IsolatedClient;
 
 // Model metadata, decoded geometry, and the OnDemand provider are process-wide.
 // Serialize the tests that reset or replace them so those mutations cannot race.
@@ -24,8 +28,37 @@ fn load_model_snapshot(cache: &str) {
     }
     client::dash3d::AnimFrame::init(40000);
     Model::init(70000, Box::new(NoopProvider));
-    let home = std::env::var("HOME").unwrap();
-    client::unpack::load_snapshot(cache, &format!("{home}/.274bot/unpack")).expect("274 snapshot");
+    client::unpack::load_snapshot(cache, &unpack_root()).expect("274 snapshot");
+}
+
+fn unpack_root() -> String {
+    format!("{}/.274bot/unpack", std::env::var("HOME").unwrap())
+}
+
+fn model_snapshot_ready(cache: &str, context: &str) -> bool {
+    let unpack = unpack_root();
+    match client::unpack::snapshot_state(cache, &unpack) {
+        Ok(client::unpack::SnapshotState::Ready(_)) => true,
+        Ok(state) => {
+            let snapshot = client::unpack::selected_version(cache)
+                .map(|version| {
+                    std::path::Path::new(&unpack)
+                        .join(version)
+                        .display()
+                        .to_string()
+                })
+                .unwrap_or_else(|_| unpack.clone());
+            eprintln!(
+                "no usable client snapshot at {snapshot} ({}); skip {context}",
+                state.describe()
+            );
+            false
+        }
+        Err(error) => {
+            eprintln!("cannot inspect client snapshot under {unpack}: {error}; skip {context}");
+            false
+        }
+    }
 }
 
 #[test]
@@ -75,7 +108,8 @@ fn draw_interface_type_model_missing_does_not_panic() {
     let mut pixels = vec![0i32; 50 * 50];
     let mut surface = client::graphics::Pix2D::with_pixels(&mut pixels, 50, 50);
     r.pix3d.set_clipping(50, 50);
-    r.draw_interface(&mut c, 1, 0, 0, 0, &mut surface);
+    r.draw_interface(&mut c, 1, 0, 0, 0, &mut surface)
+        .expect("unscoped fixture interface draw succeeds");
 }
 
 #[test]
@@ -116,14 +150,21 @@ fn npc_get_head_queues_every_missing_head_id() {
     );
 }
 
-fn hud_client() -> client::client::Client {
-    client::client::Client::new(client::client::ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: "/tmp".into(),
-        members: true,
-        lowmem: false,
-    })
+fn hud_client() -> IsolatedClient {
+    IsolatedClient::new(client::client::ClientRevision::R274, None)
+}
+fn client_with_cache(cache: String) -> IsolatedClient {
+    IsolatedClient::with_config_preserving_cache(
+        client::client::ClientConfig {
+            host: "127.0.0.1".into(),
+            port: 43594,
+            cache_dir: cache,
+            members: true,
+            lowmem: false,
+        },
+        client::client::ClientRevision::R274,
+        None,
+    )
 }
 
 /// GPU `game_draw` with the mysterious-cube main modal (`macro_cube` 6554)
@@ -134,6 +175,9 @@ fn gpu_draw_does_not_crash_on_mysterious_cube_modal() {
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&format!("{cache}/interface")).is_file() {
         eprintln!("no client cache; skip cube GPU repro");
+        return;
+    }
+    if !model_snapshot_ready(&cache, "mysterious-cube GPU repro") {
         return;
     }
 
@@ -147,13 +191,7 @@ fn gpu_draw_does_not_crash_on_mysterious_cube_modal() {
         return;
     }
 
-    let mut c = client::client::Client::new(client::client::ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     r.game_draw(&mut c);
     assert!(
         c.if_(6554).is_some(),
@@ -281,13 +319,7 @@ fn travel_modals_are_full_scene_layers() {
         return;
     }
     let mut r = client::render::Renderer::new(false);
-    let mut c = client::client::Client::new(client::client::ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     r.game_draw(&mut c);
     for (id, name) in [(3281, "ship_journey"), (802, "glidermap")] {
         let Some(root) = c.if_(id) else {
@@ -322,6 +354,9 @@ fn gpu_ship_journey_paints_the_title_over_the_scene() {
         eprintln!("no client cache; skip ship_journey GPU title");
         return;
     }
+    if !model_snapshot_ready(&cache, "ship_journey GPU title") {
+        return;
+    }
     load_model_snapshot(&cache);
     client::render::Renderer::set_prefer_gpu(true);
     let mut r = client::render::Renderer::new(false);
@@ -330,13 +365,7 @@ fn gpu_ship_journey_paints_the_title_over_the_scene() {
         client::render::Renderer::set_prefer_gpu(false);
         return;
     }
-    let mut c = client::client::Client::new(client::client::ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     c.set_draw(true);
     c.ingame = true;
     c.scene_state = 2;
@@ -376,6 +405,9 @@ fn gpu_ship_journey_stays_over_a_frozen_scene() {
         eprintln!("no client cache; skip ship_journey freeze");
         return;
     }
+    if !model_snapshot_ready(&cache, "ship_journey frozen-scene GPU repro") {
+        return;
+    }
     load_model_snapshot(&cache);
     client::render::Renderer::set_prefer_gpu(true);
     let mut r = client::render::Renderer::new(false);
@@ -384,13 +416,7 @@ fn gpu_ship_journey_stays_over_a_frozen_scene() {
         client::render::Renderer::set_prefer_gpu(false);
         return;
     }
-    let mut c = client::client::Client::new(client::client::ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     c.set_draw(true);
     c.ingame = true;
     c.scene_state = 2;

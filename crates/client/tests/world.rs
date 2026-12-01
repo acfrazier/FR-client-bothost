@@ -4,7 +4,10 @@
 // even with an unpopulated `visBacking`, so the whole scene raster path
 // (fill → renderQuickGround → gouraud) runs without a pack. A mouse click
 // on the projected ground must come back as `ground_x`/`ground_z`.
-use client::client::{Client, ClientConfig};
+
+#[path = "common/isolation.rs"]
+mod isolation;
+use client::client::ClientConfig;
 use client::config::{Cache, LocType};
 use client::core::World;
 use client::dash3d::ground::Ground;
@@ -31,7 +34,7 @@ fn one_face_model() -> Model {
         face_colour_a: Some(vec![SHADE]),
         face_colour_b: Some(vec![SHADE]),
         face_colour_c: Some(vec![SHADE]),
-        ..Default::default()
+        ..Model::default()
     };
     model.calc_bounding_cylinder();
     model
@@ -97,7 +100,8 @@ fn place_wall(
     world.set_wall(
         level, x, z, y, angle1, angle2, typecode, typecode2, 0, 0, 0, 0,
     );
-    rw.set_wall_model(world, level, x, z, model1, model2);
+    rw.set_wall_model(world, level, x, z, model1, model2)
+        .unwrap();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -119,7 +123,7 @@ fn place_scenery(
         level, x, z, y, typecode, typecode2, width, length, yaw, 0, 0, 0, 0,
     );
     let index = world.last_sprite_index().expect("sprite pushed");
-    rw.set_sprite_model(world, index, Some(model));
+    rw.set_sprite_model(world, index, Some(model)).unwrap();
 }
 
 /// A one-face model with computed point normals, as a placed loc would be
@@ -137,7 +141,7 @@ fn normals_model() -> Model {
         face_vertex_b: Some(vec![2]),
         face_vertex_c: Some(vec![1]),
         face_colour: Some(vec![SHADE]),
-        ..Default::default()
+        ..Model::default()
     };
     model.calc_bounding_cylinder();
     model.calculate_normals(64, 768, -50, -10, -50, false);
@@ -158,7 +162,9 @@ fn share_light_empty_world_is_noop() {
         max_level as usize
     ];
     let mut world = World::new(groundh, max_tile_z, max_level, max_tile_x);
-    RenderWorld::new().share_light(&mut world, 64, 768, -50, -10, -50);
+    RenderWorld::new()
+        .share_light(&mut world, 64, 768, -50, -10, -50)
+        .unwrap();
 }
 
 #[test]
@@ -174,16 +180,17 @@ fn share_light_lights_wall_models_and_consumes_normals() {
         0,
         0,
         0,
-        Some(SceneModel::Model(normals_model())),
+        Some(SceneModel::Model(normals_model().into())),
         None,
         0,
         0,
     );
 
-    rw.share_light(&mut world, 64, 768, -50, -10, -50);
+    rw.share_light(&mut world, 64, 768, -50, -10, -50).unwrap();
 
     let SceneModel::Model(model) = rw
         .wall_model1(&world, &Cache::default(), 0, 0, 1, 1)
+        .unwrap()
         .expect("wall model1")
     else {
         panic!("wall model1 must be a Model")
@@ -216,16 +223,17 @@ fn ground_item_updates_preserve_shared_wall_lighting() {
         0,
         0,
         0,
-        Some(SceneModel::Model(normals_model())),
+        Some(SceneModel::Model(normals_model().into())),
         None,
         0,
         0,
     );
-    rw.share_light(&mut world, 64, 768, -50, -10, -50);
+    rw.share_light(&mut world, 64, 768, -50, -10, -50).unwrap();
     let cache = Cache::default();
     let shade = |rw: &mut RenderWorld, world: &World| {
         let SceneModel::Model(model) = rw
             .wall_model1(world, &cache, 0, 0, 1, 1)
+            .unwrap()
             .expect("ground items must not discard the lit wall")
         else {
             panic!("wall must retain its shared-light model");
@@ -255,16 +263,17 @@ fn decor_mutations_preserve_shared_wall_lighting() {
         0,
         0,
         0,
-        Some(SceneModel::Model(normals_model())),
+        Some(SceneModel::Model(normals_model().into())),
         None,
         0,
         0,
     );
-    rw.share_light(&mut world, 64, 768, -50, -10, -50);
+    rw.share_light(&mut world, 64, 768, -50, -10, -50).unwrap();
     let cache = Cache::default();
     let shade = |rw: &mut RenderWorld, world: &World| {
         let SceneModel::Model(model) = rw
             .wall_model1(world, &cache, 0, 0, 1, 1)
+            .unwrap()
             .expect("decor mutation must retain the shared-lit wall")
         else {
             panic!("expected lit wall");
@@ -295,7 +304,7 @@ fn share_light_lights_scenery_sprites() {
         1,
         1,
         2000,
-        SceneModel::Model(normals_model()),
+        SceneModel::Model(normals_model().into()),
         0x40000000,
         0,
         1,
@@ -303,11 +312,12 @@ fn share_light_lights_scenery_sprites() {
         0,
     );
 
-    rw.share_light(&mut world, 64, 768, -50, -10, -50);
+    rw.share_light(&mut world, 64, 768, -50, -10, -50).unwrap();
 
     let index = world.scene_sprite_index(0, 1, 1).expect("sprite index");
     let SceneModel::Model(model) = rw
         .sprite_model(&world, &Cache::default(), 0, index)
+        .unwrap()
         .expect("sprite model")
     else {
         panic!("sprite model must be a Model")
@@ -321,12 +331,20 @@ fn share_light_lights_ground_decor() {
     let mut world = flat_world();
     let mut rw = RenderWorld::new();
     world.set_ground_decor(0, 1, 1, 2000, 0, 0, 0, 0, 0, 0);
-    rw.set_gd_model(&world, 0, 1, 1, Some(SceneModel::Model(normals_model())));
+    rw.set_gd_model(
+        &world,
+        0,
+        1,
+        1,
+        Some(SceneModel::Model(normals_model().into())),
+    )
+    .unwrap();
 
-    rw.share_light(&mut world, 64, 768, -50, -10, -50);
+    rw.share_light(&mut world, 64, 768, -50, -10, -50).unwrap();
 
     let SceneModel::Model(model) = rw
         .gd_model(&world, &Cache::default(), 0, 0, 1, 1)
+        .unwrap()
         .expect("ground decor")
     else {
         panic!("gd model must be a Model")
@@ -387,7 +405,8 @@ fn render_all_lights_pending_sharelight_scene_sprites() {
     world.share_light_pending = true;
 
     let mut rw = RenderWorld::new();
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let mut pix = Pix3DDraw::default();
     let mut map = PixMap::new(512, 334);
     {
@@ -405,7 +424,8 @@ fn render_all_lights_pending_sharelight_scene_sprites() {
             3,
             0,
             128,
-        );
+        )
+        .unwrap();
     }
 
     // The pending pass resolved the scene sprite and lit it: normals
@@ -413,6 +433,7 @@ fn render_all_lights_pending_sharelight_scene_sprites() {
     let index = world.scene_sprite_index(0, 1, 1).expect("sprite placed");
     let model = rw
         .sprite_model(&world, &cache, 0, index)
+        .unwrap()
         .expect("sprite model")
         .as_model()
         .expect("sprite model must be a static Model");
@@ -522,7 +543,8 @@ fn render_all_lights_animated_sharelight_loc_frames() {
     world.share_light_pending = true;
 
     let mut rw = RenderWorld::new();
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let mut pix = Pix3DDraw::default();
     let mut map = PixMap::new(512, 334);
     {
@@ -540,12 +562,14 @@ fn render_all_lights_animated_sharelight_loc_frames() {
             3,
             0,
             128,
-        );
+        )
+        .unwrap();
     }
 
     let index = world.scene_sprite_index(0, 1, 1).expect("portal placed");
     let frame = rw
         .sprite_frame_model(&world, &cache, 0, index)
+        .unwrap()
         .expect("portal frame model materialises");
     let lit = frame.face_colour_a.as_ref().expect("lit colours");
     assert!(
@@ -573,7 +597,7 @@ fn south_wall_model(winding_ccw_from_south: bool) -> Model {
         point_y: Some(vec![0, 0, -180, -180]),
         point_z: Some(vec![0, 0, 0, 0]),
         num_faces: 2,
-        ..Default::default()
+        ..Model::default()
     };
     // Viewed from -Z (camera south of the wall, looking north): CCW is
     // (0,1,2)+(0,2,3); CW is the reverse. Live walls being visible from
@@ -598,7 +622,8 @@ fn wall_pixel_count(winding_ccw_from_south: bool) -> usize {
     let wall_rgb = Pix3D::colour_table()[WALL_SHADE as usize];
     let mut world = flat_world();
     let mut rw = RenderWorld::new();
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     // SOUTH wall (WSHAPE0[3] = 8) on tile (1,2), in front of the vis-test camera.
     place_wall(
         &mut rw,
@@ -609,7 +634,9 @@ fn wall_pixel_count(winding_ccw_from_south: bool) -> usize {
         2000,
         8,
         0,
-        Some(SceneModel::Model(south_wall_model(winding_ccw_from_south))),
+        Some(SceneModel::Model(
+            south_wall_model(winding_ccw_from_south).into(),
+        )),
         None,
         0,
         0,
@@ -631,7 +658,8 @@ fn wall_pixel_count(winding_ccw_from_south: bool) -> usize {
             3,
             0,
             128,
-        );
+        )
+        .unwrap();
     }
     map.pixels.iter().filter(|&&p| p == wall_rgb).count()
 }
@@ -655,7 +683,8 @@ fn wall_pixel_count_at(winding_ccw_from_south: bool, eye_x: i32, eye_y: i32, eye
     let wall_rgb = Pix3D::colour_table()[WALL_SHADE as usize];
     let mut world = flat_world();
     let mut rw = RenderWorld::new();
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     place_wall(
         &mut rw,
         &mut world,
@@ -665,7 +694,9 @@ fn wall_pixel_count_at(winding_ccw_from_south: bool, eye_x: i32, eye_y: i32, eye
         2000,
         8,
         0,
-        Some(SceneModel::Model(south_wall_model(winding_ccw_from_south))),
+        Some(SceneModel::Model(
+            south_wall_model(winding_ccw_from_south).into(),
+        )),
         None,
         0,
         0,
@@ -687,7 +718,8 @@ fn wall_pixel_count_at(winding_ccw_from_south: bool, eye_x: i32, eye_y: i32, eye
             3,
             0,
             128,
-        );
+        )
+        .unwrap();
     }
     map.pixels.iter().filter(|&&p| p == wall_rgb).count()
 }
@@ -713,7 +745,8 @@ fn south_wall_not_swallowed_by_its_own_occluder() {
     let wall_rgb = Pix3D::colour_table()[WALL_SHADE as usize];
     let mut world = flat_world();
     let mut rw = RenderWorld::new();
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     place_wall(
         &mut rw,
         &mut world,
@@ -723,7 +756,7 @@ fn south_wall_not_swallowed_by_its_own_occluder() {
         2000,
         8,
         0,
-        Some(SceneModel::Model(south_wall_model(true))),
+        Some(SceneModel::Model(south_wall_model(true).into())),
         None,
         0,
         0,
@@ -749,7 +782,8 @@ fn south_wall_not_swallowed_by_its_own_occluder() {
             3,
             0,
             128,
-        );
+        )
+        .unwrap();
     }
     let n = map.pixels.iter().filter(|&&p| p == wall_rgb).count();
     eprintln!("south wall pixels with own occluder={n}");
@@ -782,7 +816,7 @@ fn share_light_does_not_delete_adjacent_south_walls() {
         2000,
         8,
         0,
-        Some(SceneModel::Model(wall_a)),
+        Some(SceneModel::Model(wall_a.into())),
         None,
         0,
         0,
@@ -796,16 +830,17 @@ fn share_light_does_not_delete_adjacent_south_walls() {
         2000,
         8,
         0,
-        Some(SceneModel::Model(wall_b)),
+        Some(SceneModel::Model(wall_b.into())),
         None,
         0,
         0,
     );
-    rw.share_light(&mut world, 64, 768, -50, -10, -50);
+    rw.share_light(&mut world, 64, 768, -50, -10, -50).unwrap();
 
     for x in [1, 2] {
         let SceneModel::Model(model) = rw
             .wall_model1(&world, &Cache::default(), 0, 0, x, 2)
+            .unwrap()
             .expect("wall")
         else {
             panic!("model");
@@ -879,7 +914,8 @@ fn count_non_ground_at(
             3,
             yaw,
             pitch,
-        );
+        )
+        .unwrap();
     }
     let ground = Pix3D::colour_table()[SHADE as usize];
     map.pixels
@@ -953,7 +989,8 @@ fn painted_house_wall_covers_from_outside_after_share_light() {
     Pix3D::init_colour_table(0.6);
     let mut world = flat_world();
     let mut rw = RenderWorld::new();
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     place_wall(
         &mut rw,
         &mut world,
@@ -963,12 +1000,12 @@ fn painted_house_wall_covers_from_outside_after_share_light() {
         2000,
         8,
         0,
-        Some(SceneModel::Model(model)),
+        Some(SceneModel::Model(model.into())),
         None,
         0,
         0,
     );
-    rw.share_light(&mut world, 64, 768, -50, -10, -50);
+    rw.share_light(&mut world, 64, 768, -50, -10, -50).unwrap();
     let n = count_non_ground(&mut world, &mut rw, 192, 1950, 64);
     assert!(
         n > 50,
@@ -1064,13 +1101,13 @@ fn eight_tile_south_occluder_does_not_eat_outside_walls() {
             groundh,
             8,
             0,
-            Some(SceneModel::Model(model)),
+            Some(SceneModel::Model(model.into())),
             None,
             0,
             0,
         );
     }
-    rw.share_light(&mut world, 64, 768, -50, -10, -50);
+    rw.share_light(&mut world, 64, 768, -50, -10, -50).unwrap();
     // finishBuild type-2 box for the 8-tile SOUTH run, stored on outdoor
     // max_level 3.
     world.set_occlude(
@@ -1084,7 +1121,8 @@ fn eight_tile_south_occluder_does_not_eat_outside_walls() {
         wall_z * 128,
     );
 
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     Pix3D::init_colour_table(0.6);
     let mut pix = textured_pix();
     let mut map = PixMap::new(512, 334);
@@ -1104,7 +1142,8 @@ fn eight_tile_south_occluder_does_not_eat_outside_walls() {
             3,
             0,
             128,
-        );
+        )
+        .unwrap();
     }
     let ground = Pix3D::colour_table()[SHADE as usize];
     let n = map
@@ -1167,7 +1206,7 @@ fn house_world_with_interior(rw: &mut RenderWorld, scenery: bool) -> World {
             2000,
             8,
             0,
-            Some(SceneModel::Model(south_wall_model(true))),
+            Some(SceneModel::Model(south_wall_model(true).into())),
             None,
             0,
             0,
@@ -1181,7 +1220,7 @@ fn house_world_with_interior(rw: &mut RenderWorld, scenery: bool) -> World {
             7,
             9,
             2000,
-            SceneModel::Model(one_face_model()),
+            SceneModel::Model(one_face_model().into()),
             0,
             0,
             1,
@@ -1201,7 +1240,8 @@ fn count_wall_shade(
 ) -> usize {
     Pix3D::init_colour_table(0.6);
     let wall_rgb = Pix3D::colour_table()[WALL_SHADE as usize];
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let mut pix = Pix3DDraw::default();
     let mut map = PixMap::new(512, 334);
     {
@@ -1219,7 +1259,8 @@ fn count_wall_shade(
             3,
             0,
             128,
-        );
+        )
+        .unwrap();
     }
     map.pixels.iter().filter(|&&p| p == wall_rgb).count()
 }
@@ -1289,7 +1330,7 @@ fn south_wall_covers_when_camera_is_southeast() {
         2000,
         8,
         0,
-        Some(SceneModel::Model(south_wall_model(true))),
+        Some(SceneModel::Model(south_wall_model(true).into())),
         None,
         0,
         0,
@@ -1388,7 +1429,8 @@ fn render_all_writes_pixels_and_picks_ground_tile() {
             0,
             0,
             512,
-        );
+        )
+        .unwrap();
     }
 
     assert!(
@@ -1420,7 +1462,8 @@ fn render_all_writes_pixels_and_picks_ground_tile() {
             0,
             0,
             512,
-        );
+        )
+        .unwrap();
     }
     assert_eq!(world.ground_x, -1);
     assert_eq!(world.ground_z, -1);
@@ -1440,7 +1483,7 @@ fn render_all_renders_scenery_sprites() {
         1,
         2,
         2000,
-        SceneModel::Model(one_face_model()),
+        SceneModel::Model(one_face_model().into()),
         0x40000000 + (5 << 14),
         0,
         1,
@@ -1465,7 +1508,8 @@ fn render_all_renders_scenery_sprites() {
             0,
             0,
             512,
-        );
+        )
+        .unwrap();
     }
 
     // The sprite's model is rendered this cycle (cycle stamped) and the
@@ -1498,7 +1542,8 @@ fn reset_vis_calc_marks_near_tiles_visible() {
     Pix3D::init_colour_table(0.6);
     let mut world = flat_world();
     let mut rw = RenderWorld::new();
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
 
     let mut pix = Pix3DDraw::default();
     let mut map = PixMap::new(512, 334);
@@ -1517,7 +1562,8 @@ fn reset_vis_calc_marks_near_tiles_visible() {
             3,
             0,
             128,
-        );
+        )
+        .unwrap();
     }
     assert!(
         map.pixels.iter().any(|&p| p != 0),
@@ -1600,19 +1646,21 @@ fn render_all_non_flat_diagonal_quick_ground_uses_own_corners() {
         let mut surface = Pix2D::with_pixels(&mut flat_map.pixels, flat_map.width, flat_map.height);
         flat_pix.set_render_clipping(&surface);
         flat_pix.trans = 0;
-        flat_rw.render_all(
-            &mut flat_world,
-            &mut flat_pix,
-            &mut surface,
-            &Cache::default(),
-            0,
-            192,
-            0,
-            192,
-            0,
-            0,
-            512,
-        );
+        flat_rw
+            .render_all(
+                &mut flat_world,
+                &mut flat_pix,
+                &mut surface,
+                &Cache::default(),
+                0,
+                192,
+                0,
+                192,
+                0,
+                0,
+                512,
+            )
+            .expect("unscoped flat quick-ground render stays within its render budget");
     }
 
     let mut nonflat_world = diagonal_world(true);
@@ -1627,19 +1675,21 @@ fn render_all_non_flat_diagonal_quick_ground_uses_own_corners() {
         );
         nonflat_pix.set_render_clipping(&surface);
         nonflat_pix.trans = 0;
-        nonflat_rw.render_all(
-            &mut nonflat_world,
-            &mut nonflat_pix,
-            &mut surface,
-            &Cache::default(),
-            0,
-            192,
-            0,
-            192,
-            0,
-            0,
-            512,
-        );
+        nonflat_rw
+            .render_all(
+                &mut nonflat_world,
+                &mut nonflat_pix,
+                &mut surface,
+                &Cache::default(),
+                0,
+                192,
+                0,
+                192,
+                0,
+                0,
+                512,
+            )
+            .expect("unscoped non-flat quick-ground render stays within its render budget");
     }
 
     // Both renders must actually draw the textured ground ...
@@ -1727,15 +1777,15 @@ fn ns_box_model(sharelight_cube: bool) -> Model {
         point_y: Some(vec![0, 0, -200, -200, 0, 0, -200, -200]),
         point_z: Some(vec![-128, -128, -128, -128, 128, 128, 128, 128]),
         num_faces: 4,
-        ..Default::default()
+        // South (z=-128): (0,1,2)+(0,2,3). North (z=+128): reversed (4,6,5)+(4,7,6).
+        face_vertex_a: Some(vec![0, 0, 4, 4]),
+        face_vertex_b: Some(vec![1, 2, 6, 7]),
+        face_vertex_c: Some(vec![2, 3, 5, 6]),
+        face_colour_a: Some(vec![SOUTH_SHADE, SOUTH_SHADE, NORTH_SHADE, NORTH_SHADE]),
+        face_colour_b: Some(vec![SOUTH_SHADE, SOUTH_SHADE, NORTH_SHADE, NORTH_SHADE]),
+        face_colour_c: Some(vec![SOUTH_SHADE, SOUTH_SHADE, NORTH_SHADE, NORTH_SHADE]),
+        ..Model::default()
     };
-    // South (z=-128): (0,1,2)+(0,2,3). North (z=+128): reversed (4,6,5)+(4,7,6).
-    model.face_vertex_a = Some(vec![0, 0, 4, 4]);
-    model.face_vertex_b = Some(vec![1, 2, 6, 7]);
-    model.face_vertex_c = Some(vec![2, 3, 5, 6]);
-    model.face_colour_a = Some(vec![SOUTH_SHADE, SOUTH_SHADE, NORTH_SHADE, NORTH_SHADE]);
-    model.face_colour_b = Some(vec![SOUTH_SHADE, SOUTH_SHADE, NORTH_SHADE, NORTH_SHADE]);
-    model.face_colour_c = Some(vec![SOUTH_SHADE, SOUTH_SHADE, NORTH_SHADE, NORTH_SHADE]);
     if sharelight_cube {
         model.face_colour = Some(vec![SOUTH_SHADE, SOUTH_SHADE, NORTH_SHADE, NORTH_SHADE]);
         model.calculate_normals(64, 768, -50, -10, -50, false);
@@ -1798,7 +1848,7 @@ fn render_box_in_world(sharelight_cube: bool, yaw: i32, pitch: i32) -> (usize, u
         6,
         8,
         2000,
-        SceneModel::Model(ns_box_model(sharelight_cube)),
+        SceneModel::Model(ns_box_model(sharelight_cube).into()),
         0,
         0,
         2,
@@ -1818,12 +1868,13 @@ fn render_box_in_world(sharelight_cube: bool, yaw: i32, pitch: i32) -> (usize, u
         2000,
         16,
         0,
-        Some(SceneModel::Model(south_wall_model(true))),
+        Some(SceneModel::Model(south_wall_model(true).into())),
         None,
         0,
         0,
     );
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let mut pix = Pix3DDraw::default();
     let mut map = PixMap::new(512, 334);
     {
@@ -1847,7 +1898,8 @@ fn render_box_in_world(sharelight_cube: bool, yaw: i32, pitch: i32) -> (usize, u
             3,
             yaw,
             pitch,
-        );
+        )
+        .unwrap();
     }
     count_shades(&map.pixels, south_rgb, north_rgb)
 }
@@ -1993,14 +2045,14 @@ fn varrock_fountain_facing_side_covers() {
         6,
         8,
         groundh,
-        SceneModel::Model(model),
+        SceneModel::Model(model.into()),
         0,
         0,
         width,
         length,
         0,
     );
-    rw.share_light(&mut world, 64, 768, -50, -10, -50);
+    rw.share_light(&mut world, 64, 768, -50, -10, -50).unwrap();
 
     if let Some(l879) = cache.locs.get(879) {
         eprintln!(
@@ -2009,7 +2061,8 @@ fn varrock_fountain_facing_side_covers() {
         );
     }
 
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let ground = Pix3D::colour_table()[SHADE as usize];
     let mut count_at = |yaw: i32, eye_x: i32, eye_y: i32, eye_z: i32| -> usize {
         let mut pix = textured_pix();
@@ -2029,7 +2082,8 @@ fn varrock_fountain_facing_side_covers() {
                 3,
                 yaw,
                 128,
-            );
+            )
+            .unwrap();
         }
         map.pixels
             .iter()
@@ -2137,7 +2191,7 @@ fn fountain_facing_side_survives_dense_neighbours() {
         fx,
         fz,
         groundh,
-        SceneModel::Model(model),
+        SceneModel::Model(model.into()),
         0,
         0,
         2,
@@ -2158,7 +2212,7 @@ fn fountain_facing_side_survives_dense_neighbours() {
                 groundh,
                 8,
                 0,
-                Some(SceneModel::Model(south_wall_model(true))),
+                Some(SceneModel::Model(south_wall_model(true).into())),
                 None,
                 0,
                 0,
@@ -2170,7 +2224,7 @@ fn fountain_facing_side_survives_dense_neighbours() {
                 x,
                 z,
                 groundh,
-                SceneModel::Model(one_face_model()),
+                SceneModel::Model(one_face_model().into()),
                 0,
                 0,
                 1,
@@ -2179,8 +2233,9 @@ fn fountain_facing_side_survives_dense_neighbours() {
             );
         }
     }
-    rw.share_light(&mut world, 64, 768, -50, -10, -50);
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.share_light(&mut world, 64, 768, -50, -10, -50).unwrap();
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
 
     let pitch = 128i32;
     let (ex, ey, ez) = orbit_eye(
@@ -2208,7 +2263,8 @@ fn fountain_facing_side_survives_dense_neighbours() {
             3,
             0,
             pitch,
-        );
+        )
+        .unwrap();
     }
     let ground = Pix3D::colour_table()[SHADE as usize];
     let wall = Pix3D::colour_table()[WALL_SHADE as usize];
@@ -2283,7 +2339,7 @@ fn camera_facing_box_survives_full_vis_window() {
         50,
         52,
         groundh,
-        SceneModel::Model(box_model),
+        SceneModel::Model(box_model.into()),
         0,
         0,
         2,
@@ -2302,7 +2358,7 @@ fn camera_facing_box_survives_full_vis_window() {
                 x,
                 z,
                 groundh,
-                SceneModel::Model(one_face_model()),
+                SceneModel::Model(one_face_model().into()),
                 0,
                 0,
                 1,
@@ -2311,7 +2367,8 @@ fn camera_facing_box_survives_full_vis_window() {
             );
         }
     }
-    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+    rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+        .unwrap();
     let (ex, ey, ez) = orbit_eye(51 * 128, groundh - 50, 52 * 128, pitch, 0, pitch * 3 + 600);
     let mut pix = Pix3DDraw::default();
     let mut map = PixMap::new(512, 334);
@@ -2330,7 +2387,8 @@ fn camera_facing_box_survives_full_vis_window() {
             3,
             0,
             pitch,
-        );
+        )
+        .unwrap();
     }
     let south = map.pixels.iter().filter(|&&p| p == south_rgb).count();
     eprintln!("104-map south-face pixels={south} eye=({ex},{ey},{ez})");
@@ -2370,10 +2428,10 @@ fn core_world_has_typecodes_without_renderer() {
     // The `Client.world` field is the same sim world: a scene placed
     // through the Client resolves typecodes without constructing a
     // renderer or a render world.
-    let mut c = Client::new(ClientConfig {
+    let mut c = isolation::IsolatedClient::with_default_config(ClientConfig {
         host: "127.0.0.1".into(),
         port: 43594,
-        cache_dir: "/tmp".into(),
+        cache_dir: String::new(),
         members: true,
         lowmem: false,
     });

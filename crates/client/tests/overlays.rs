@@ -2,6 +2,9 @@
 // bubbles, health bars and hitmarks drawn into `area_game`. The projection
 // tests need no cache; the sprite/draw tests need the real `media`/`title`
 // packs and skip when they are absent (see hud.rs).
+
+#[path = "common/isolation.rs"]
+mod isolation;
 use std::sync::Arc;
 
 use client::client::{Client, ClientConfig, ClientPlayer};
@@ -11,25 +14,29 @@ use client::graphics::{Colour, Pix32};
 use client::render::{project_area_game, Renderer};
 use std::collections::HashMap;
 
-fn client() -> Client {
-    Client::new(ClientConfig {
+fn client() -> isolation::IsolatedClient {
+    isolation::IsolatedClient::with_default_config(ClientConfig {
         host: "127.0.0.1".into(),
         port: 43594,
-        cache_dir: "/tmp".into(),
+        cache_dir: String::new(),
         members: true,
         lowmem: false,
     })
 }
 
 /// A client whose `media` sprites and fonts are loaded (`prepare_game`).
-fn overlay_client(cache: &str, r: &mut Renderer) -> Client {
-    let mut c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache.into(),
-        members: true,
-        lowmem: false,
-    });
+fn overlay_client(cache: &str, r: &mut Renderer) -> isolation::IsolatedClient {
+    let mut c = isolation::IsolatedClient::with_config_preserving_cache(
+        ClientConfig {
+            host: "127.0.0.1".into(),
+            port: 43594,
+            cache_dir: cache.into(),
+            members: true,
+            lowmem: false,
+        },
+        client::client::ClientRevision::R274,
+        None,
+    );
     c.ingame = true;
     r.game_draw(&mut c);
     c
@@ -104,6 +111,7 @@ fn prepare_game_depacks_headicons() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("media").is_file() {
+        eprintln!("SKIP prepare_game_depacks_headicons: local media pack is missing");
         return;
     }
     let _c = overlay_client(&cache, &mut r);
@@ -127,6 +135,7 @@ fn entity_overlays_plots_prayer_headicon() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("media").is_file() {
+        eprintln!("SKIP entity_overlays_plots_prayer_headicon: local media pack is missing");
         return;
     }
     let mut c = overlay_client(&cache, &mut r);
@@ -148,10 +157,10 @@ fn entity_overlays_plots_prayer_headicon() {
     player.entity.z = 1280;
     player.entity.height = 100;
     c.local_player = Some(player);
-    r.entity_overlays(&mut c);
+    r.entity_overlays(&mut c).unwrap();
     let control = r.area_game.as_ref().unwrap().pixels.clone();
     c.local_player.as_mut().unwrap().headicons = 1 << 3; // protect-melee bit
-    r.entity_overlays(&mut c);
+    r.entity_overlays(&mut c).unwrap();
     let rendered = r.area_game.as_ref().unwrap().pixels.clone();
     let n_control = control.iter().filter(|&&p| p == melee).count();
     let n_rendered = rendered.iter().filter(|&&p| p == melee).count();
@@ -167,6 +176,7 @@ fn entity_overlays_collects_chat_bubble() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("media").is_file() {
+        eprintln!("SKIP entity_overlays_collects_chat_bubble: local media pack is missing");
         return;
     }
     let mut c = overlay_client(&cache, &mut r);
@@ -180,7 +190,7 @@ fn entity_overlays_collects_chat_bubble() {
     player.entity.height = 100;
     player.entity.chat_message = Some("hi".into());
     c.local_player = Some(player);
-    r.entity_overlays(&mut c);
+    r.entity_overlays(&mut c).unwrap();
     assert!(r.chat_count >= 1, "the chat bubble must be collected");
     assert_eq!(r.chats[0], "hi");
     // The bubble draws centred black-then-yellow text in area_game.
@@ -196,6 +206,7 @@ fn entity_overlays_npc_hint_changes_for_blink_and_movement() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("media").is_file() {
+        eprintln!("SKIP entity_overlays_npc_hint_changes_for_blink_and_movement: local media pack is missing");
         return;
     }
     let mut c = overlay_client(&cache, &mut r);
@@ -213,11 +224,11 @@ fn entity_overlays_npc_hint_changes_for_blink_and_movement() {
 
     c.loop_cycle = 0;
     r.area_game.as_mut().unwrap().pixels.fill(0);
-    r.entity_overlays(&mut c);
+    r.entity_overlays(&mut c).unwrap();
     let visible = r.area_game.as_ref().unwrap().pixels.clone();
     c.loop_cycle = 10;
     r.area_game.as_mut().unwrap().pixels.fill(0);
-    r.entity_overlays(&mut c);
+    r.entity_overlays(&mut c).unwrap();
     let hidden = r.area_game.as_ref().unwrap().pixels.clone();
     assert_ne!(
         visible, hidden,
@@ -227,7 +238,7 @@ fn entity_overlays_npc_hint_changes_for_blink_and_movement() {
     c.loop_cycle = 0;
     c.npc[0].as_mut().unwrap().entity.x = 640;
     r.area_game.as_mut().unwrap().pixels.fill(0);
-    r.entity_overlays(&mut c);
+    r.entity_overlays(&mut c).unwrap();
     let moved = r.area_game.as_ref().unwrap().pixels.clone();
     assert_ne!(visible, moved, "NPC hint crown must follow NPC movement");
 }

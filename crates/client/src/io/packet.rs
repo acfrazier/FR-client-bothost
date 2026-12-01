@@ -331,6 +331,23 @@ impl Packet {
         Self::getcrc(src, offset, length) == expected
     }
 
+    fn allocation_capacity(kind: i32) -> usize {
+        match kind {
+            0 => 100,
+            1 => 5000,
+            _ => 30000,
+        }
+    }
+
+    #[cfg(feature = "render-test-hooks")]
+    pub fn render_test_capacities() -> [usize; 3] {
+        [
+            Self::allocation_capacity(0),
+            Self::allocation_capacity(1),
+            Self::allocation_capacity(2),
+        ]
+    }
+
     pub fn alloc(kind: i32) -> Packet {
         let cached = match kind {
             0 => CACHE_MIN.with(|c| c.borrow_mut().pop()),
@@ -342,11 +359,7 @@ impl Packet {
             p.role = PacketRole::General;
             return p;
         }
-        match kind {
-            0 => Packet::new(vec![0; 100]),
-            1 => Packet::new(vec![0; 5000]),
-            _ => Packet::new(vec![0; 30000]),
-        }
+        Packet::new(vec![0; Self::allocation_capacity(kind)])
     }
 
     pub(crate) fn alloc_inbound(kind: i32) -> Packet {
@@ -665,9 +678,14 @@ mod observer_memory_tests {
         }
         let packet_size = std::mem::size_of::<Packet>();
         let client_size = std::mem::size_of::<crate::client::Client>();
-        println!("S3 client memory: packet={packet_size} client={client_size}");
+        let nav_debug_fields = std::mem::size_of::<Option<crate::render::budget::BudgetCharge>>()
+            + std::mem::size_of::<Option<crate::render::budget::RenderLimit>>();
+        println!(
+            "S3 client memory: packet={packet_size} client={client_size} nav_debug_fields={nav_debug_fields}"
+        );
         // The whole per-slot Client, 28,872 B measured on both Linux (the CI
-        // lane) and macOS. The inventory's rule allows +8% rounded to an
+        // lane) and macOS before the nav-debug budget fields (`nav_debug_fields`
+        // above). The inventory's rule allows +8% rounded to an
         // 8-byte boundary: 28,872 * 1.08 = 31,181.8 -> 31,184 B. This also
         // covers other 64-bit targets; a smaller layout passes the ceiling.
         #[cfg(target_pointer_width = "64")]
@@ -680,63 +698,14 @@ mod observer_memory_tests {
 
 #[cfg(test)]
 mod outbound_memory_tests {
-    use crate::client::{Client, ClientConfig, ClientNpc, ClientPlayer, MiniMenuAction};
+    use crate::client::{ClientConfig, ClientNpc, ClientPlayer, MiniMenuAction};
     use crate::io::{map_client_prot, ClientProt, ClientProt377, ClientRevision};
-    use std::alloc::{GlobalAlloc, Layout, System};
-    use std::cell::Cell;
+    use crate::test_allocator::COUNT;
 
     const WARM_WRITES: usize = 128;
     const R274_WARM_ALLOCATION_BASELINE: usize = WARM_WRITES;
     const R289_WARM_ALLOCATION_BASELINE: usize = WARM_WRITES;
     const R377_WARM_ALLOCATION_BASELINE: usize = WARM_WRITES;
-
-    struct Counting;
-
-    thread_local! {
-        static COUNT: Cell<Option<usize>> = const { Cell::new(None) };
-    }
-
-    // SAFETY: All allocator calls are forwarded unchanged to `System`; only a
-    // thread-local event counter is updated while a measurement is active.
-    unsafe impl GlobalAlloc for Counting {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            COUNT.with(|count| {
-                if let Some(n) = count.get() {
-                    count.set(Some(n + 1));
-                }
-            });
-            // SAFETY: The caller supplies a valid layout that is forwarded intact.
-            unsafe { System.alloc(layout) }
-        }
-
-        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            COUNT.with(|count| {
-                if let Some(n) = count.get() {
-                    count.set(Some(n + 1));
-                }
-            });
-            // SAFETY: The caller supplies a valid layout that is forwarded intact.
-            unsafe { System.alloc_zeroed(layout) }
-        }
-
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            COUNT.with(|count| {
-                if let Some(n) = count.get() {
-                    count.set(Some(n + 1));
-                }
-            });
-            // SAFETY: The pointer and original layout are forwarded unchanged.
-            unsafe { System.realloc(ptr, layout, new_size) }
-        }
-
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            // SAFETY: The pointer and original layout are forwarded unchanged.
-            unsafe { System.dealloc(ptr, layout) }
-        }
-    }
-
-    #[global_allocator]
-    static ALLOCATOR: Counting = Counting;
 
     fn allocations(f: impl FnOnce()) -> usize {
         COUNT.with(|count| count.set(Some(0)));
@@ -745,11 +714,11 @@ mod outbound_memory_tests {
     }
 
     fn assert_revision_outbound_allocation_gate(revision: ClientRevision) -> usize {
-        let mut client = Client::new_with_revision(
+        let (mut client, _environment) = crate::client::test_support::isolated_client(
             ClientConfig {
-                host: "127.0.0.1".into(),
-                port: 43594,
-                cache_dir: "/tmp".into(),
+                host: String::new(),
+                port: 0,
+                cache_dir: String::new(),
                 members: true,
                 lowmem: false,
             },

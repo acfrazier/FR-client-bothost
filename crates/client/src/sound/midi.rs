@@ -14,6 +14,11 @@ pub struct PreparedSong(pub Box<dyn Any + Send>);
 /// can run it without holding the lock the audio callback renders under.
 pub type SongPreparer = Box<dyn FnOnce(&[u8]) -> PreparedSong + Send>;
 
+/// The slow half of starting a song the backend held for the SoundFont load
+/// (synthesizer build only; the song is already parsed), detached like a
+/// [`SongPreparer`] so it runs without the shared `midi` lock.
+pub type DeferredStart = Box<dyn FnOnce() -> PreparedSong + Send>;
+
 pub trait Midi: Send {
     /// `saveMidi(fading, data)`: start the on-demand archive-2 bytes. The
     /// 274 `midivol` ladder is applied by the output `Fade`, never here.
@@ -36,7 +41,22 @@ pub trait Midi: Send {
     fn play_prepared(&mut self, _song: PreparedSong, _volume: i32, _fading: bool) -> bool {
         false
     }
-    /// `stopMidi()`: silence the current song.
+    /// True while the backend holds a song it could not start yet because the
+    /// host's background SoundFont load (`preload_sound_font_async`) is still
+    /// running. Only the `audio` backend ever defers; the song is released by
+    /// [`Midi::take_deferred_start`].
+    fn awaiting_sound_font(&self) -> bool {
+        false
+    }
+    /// Release the held song once the SoundFont is ready: the returned start
+    /// builds its synthesizer off the lock (no file read left to do) and its
+    /// result goes to [`Midi::play_prepared`]. `None` while the load is still
+    /// running or when nothing is held.
+    fn take_deferred_start(&mut self) -> Option<DeferredStart> {
+        None
+    }
+    /// `stopMidi()`: silence the current song. A song still held for the
+    /// SoundFont load is dropped too.
     fn stop(&mut self);
     /// True while the backend is still rendering. Headless backends report
     /// true (the control plane owns the fade); the audio backend reports
@@ -73,7 +93,8 @@ mod rusty {
     use std::fs::File;
     use std::io::Cursor;
     use std::path::Path;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock};
 
     fn sound_font_candidates(cache_dir: &str) -> Vec<String> {
         let mut out = vec![
@@ -122,26 +143,103 @@ mod rusty {
         MidiFile, MidiFileLoopType, MidiFileSequencer, SoundFont, Synthesizer, SynthesizerSettings,
     };
 
-    use super::{Midi, PreparedSong, SongPreparer};
+    use super::{DeferredStart, Midi, PreparedSong, SongPreparer};
 
     const SAMPLE_RATE: i32 = 22050;
 
-    fn shared_sound_font(cache_dir: &str) -> Option<Arc<SoundFont>> {
-        static FONT: std::sync::OnceLock<Option<Arc<SoundFont>>> = std::sync::OnceLock::new();
-        FONT.get_or_init(|| {
-            for candidate in sound_font_candidates(cache_dir) {
-                if let Ok(mut file) = File::open(&candidate) {
-                    if let Ok(font) = SoundFont::new(&mut file) {
-                        return Some(Arc::new(font));
-                    }
+    /// The process-wide SoundFont: `None` inside means "looked, none found".
+    static FONT: OnceLock<Option<Arc<SoundFont>>> = OnceLock::new();
+    /// Set by [`preload_sound_font_async`]: the host loads the SoundFont on a
+    /// background thread, so a play must never touch the disk itself.
+    static HOST_PRELOAD: AtomicBool = AtomicBool::new(false);
+
+    /// The SoundFont search: first readable candidate wins; logs once when
+    /// none is found.
+    fn load_sound_font(cache_dir: &str) -> Option<Arc<SoundFont>> {
+        for candidate in sound_font_candidates(cache_dir) {
+            if let Ok(mut file) = File::open(&candidate) {
+                if let Ok(font) = SoundFont::new(&mut file) {
+                    return Some(Arc::new(font));
                 }
             }
-            eprintln!(
-                "audio: no soundfont (looked for Florestan.sf2 / SCC1_Florestan.sf2 under {cache_dir} and engine/public); midi silent"
-            );
-            None
+        }
+        eprintln!(
+            "audio: no soundfont (looked for Florestan.sf2 / SCC1_Florestan.sf2 under {cache_dir} and engine/public); midi silent"
+        );
+        None
+    }
+
+    /// Lazy synchronous load (the standalone client path): the first caller
+    /// reads the file, everyone else waits for that one load.
+    fn shared_sound_font(cache_dir: &str) -> Option<Arc<SoundFont>> {
+        FONT.get_or_init(|| load_sound_font(cache_dir)).clone()
+    }
+
+    /// What a play sees of the SoundFont.
+    enum FontLookup {
+        /// Loaded (or known missing: `None`).
+        Ready(Option<Arc<SoundFont>>),
+        /// The host's background load has not finished. Never blocks, never
+        /// reads a file.
+        Loading,
+    }
+
+    fn font_for_play(cache_dir: &str) -> FontLookup {
+        if HOST_PRELOAD.load(Ordering::Acquire) {
+            FONT.get()
+                .map_or(FontLookup::Loading, |font| FontLookup::Ready(font.clone()))
+        } else {
+            FontLookup::Ready(shared_sound_font(cache_dir))
+        }
+    }
+
+    /// Host opt-in: load the SoundFont once on a background thread so no song
+    /// ever reads the file on the caller's (slot) thread. After this call a
+    /// play that arrives before the load finishes is held by the backend and
+    /// started by `Client::music_tick` once the font is ready. A missing or
+    /// unreadable font ends as "silent", logged once, never probed again.
+    /// Idempotent: the first call's `cache_dir` is the one searched. Without
+    /// this call the backend keeps its lazy synchronous load.
+    pub fn preload_sound_font_async(cache_dir: &str) {
+        spawn_preload(cache_dir, || {});
+    }
+
+    fn spawn_preload(
+        cache_dir: &str,
+        before_load: impl FnOnce() + Send + 'static,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        if HOST_PRELOAD.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let cache_dir = cache_dir.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("soundfont-preload".into())
+            .spawn(move || {
+                before_load();
+                shared_sound_font(&cache_dir);
+            });
+        match spawned {
+            Ok(handle) => Some(handle),
+            Err(_) => {
+                // No thread, no background load: fall back to the lazy load.
+                HOST_PRELOAD.store(false, Ordering::Release);
+                None
+            }
+        }
+    }
+
+    /// Test seam: like [`preload_sound_font_async`], but the loader thread
+    /// waits for `gate` (a message or the sender's drop) before it touches
+    /// the disk, so a test controls exactly when the load finishes. Returns
+    /// the loader's handle; joining it means the font state is final.
+    #[cfg(feature = "test-support")]
+    pub fn preload_sound_font_async_gated(
+        cache_dir: &str,
+        gate: std::sync::mpsc::Receiver<()>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        spawn_preload(cache_dir, move || {
+            let _ = gate.recv();
         })
-        .clone()
     }
 
     fn sequencer_from_font(sound_font: &Arc<SoundFont>) -> Option<MidiFileSequencer> {
@@ -162,6 +260,10 @@ mod rusty {
     pub struct RustyMidi {
         cache_dir: String,
         sequencer: Option<MidiFileSequencer>,
+        /// The newest song that arrived while the host's background
+        /// SoundFont load was still running, already parsed; see
+        /// `take_deferred_start`.
+        deferred: Option<Arc<MidiFile>>,
     }
 
     impl RustyMidi {
@@ -169,6 +271,7 @@ mod rusty {
             Self {
                 cache_dir: cache_dir.to_string(),
                 sequencer: None,
+                deferred: None,
             }
         }
 
@@ -187,6 +290,7 @@ mod rusty {
             Some(Self {
                 cache_dir: String::new(),
                 sequencer: Some(sequencer),
+                deferred: None,
             })
         }
 
@@ -217,10 +321,21 @@ mod rusty {
                 self.sequencer = sequencer;
             }
             let midi_file = match outcome {
-                Outcome::Silent => return true,
+                Outcome::AwaitingFont(song) => {
+                    // The newest valid song wins; the slot thread did no disk
+                    // work.
+                    self.deferred = Some(song);
+                    return true;
+                }
+                Outcome::Silent => {
+                    self.deferred = None;
+                    return true;
+                }
+                // A rejected song keeps the old state, a held song included.
                 Outcome::Rejected => return false,
                 Outcome::Song(midi_file) => midi_file,
             };
+            self.deferred = None;
             let Some(sequencer) = &mut self.sequencer else {
                 return true;
             };
@@ -241,6 +356,9 @@ mod rusty {
         /// No SoundFont/synthesizer: the backend accepts and stays silent,
         /// like `NullMidi`; there is nothing to leave playing.
         Silent,
+        /// The host's background SoundFont load is still running: the parsed
+        /// song is held until it finishes. Nothing was read from disk.
+        AwaitingFont(Arc<MidiFile>),
         /// The bytes are not a MIDI file the backend can play.
         Rejected,
         Song(Arc<MidiFile>),
@@ -251,7 +369,20 @@ mod rusty {
     /// backend state, so it runs without the shared lock.
     fn prepare(cache_dir: &str, needs_sequencer: bool, data: &[u8]) -> Prepared {
         let sequencer = if needs_sequencer {
-            shared_sound_font(cache_dir).and_then(|font| sequencer_from_font(&font))
+            match font_for_play(cache_dir) {
+                FontLookup::Loading => {
+                    // Parsing needs no SoundFont and no disk: validate now, so
+                    // garbage never replaces a valid held song.
+                    return Prepared {
+                        sequencer: None,
+                        outcome: match parse_song(data) {
+                            Some(song) => Outcome::AwaitingFont(song),
+                            None => Outcome::Rejected,
+                        },
+                    };
+                }
+                FontLookup::Ready(font) => font.and_then(|font| sequencer_from_font(&font)),
+            }
         } else {
             None
         };
@@ -261,17 +392,20 @@ mod rusty {
                 outcome: Outcome::Silent,
             };
         }
-        let outcome = match MidiFile::new_with_loop_type(
-            &mut Cursor::new(data),
-            MidiFileLoopType::RpgMaker,
-        ) {
-            Ok(midi_file) => Outcome::Song(Arc::new(midi_file)),
-            // A rejected swap-in must not silently keep the old song: the
-            // caller leaves the fade at the floor, so the previous song
-            // cannot come back at full volume.
-            Err(_) => Outcome::Rejected,
+        // A rejected swap-in must not silently keep the old song: the caller
+        // leaves the fade at the floor, so the previous song cannot come back
+        // at full volume.
+        let outcome = match parse_song(data) {
+            Some(midi_file) => Outcome::Song(midi_file),
+            None => Outcome::Rejected,
         };
         Prepared { sequencer, outcome }
+    }
+
+    fn parse_song(data: &[u8]) -> Option<Arc<MidiFile>> {
+        MidiFile::new_with_loop_type(&mut Cursor::new(data), MidiFileLoopType::RpgMaker)
+            .ok()
+            .map(Arc::new)
     }
 
     impl Midi for RustyMidi {
@@ -302,7 +436,27 @@ mod rusty {
                 .is_some_and(|s| !s.end_of_sequence())
         }
 
+        fn awaiting_sound_font(&self) -> bool {
+            self.deferred.is_some()
+        }
+
+        fn take_deferred_start(&mut self) -> Option<DeferredStart> {
+            // `FONT.get()` never blocks: ready means loaded or known missing.
+            let font = FONT.get()?.clone();
+            let song = self.deferred.take()?;
+            Some(Box::new(move || {
+                let sequencer = font.and_then(|font| sequencer_from_font(&font));
+                let outcome = if sequencer.is_some() {
+                    Outcome::Song(song)
+                } else {
+                    Outcome::Silent
+                };
+                PreparedSong(Box::new(Prepared { sequencer, outcome }))
+            }))
+        }
+
         fn stop(&mut self) {
+            self.deferred = None;
             if let Some(sequencer) = &mut self.sequencer {
                 sequencer.stop();
             }
@@ -319,5 +473,7 @@ mod rusty {
     }
 }
 
+#[cfg(all(feature = "audio", feature = "test-support"))]
+pub use rusty::preload_sound_font_async_gated;
 #[cfg(feature = "audio")]
-pub use rusty::RustyMidi;
+pub use rusty::{preload_sound_font_async, RustyMidi};

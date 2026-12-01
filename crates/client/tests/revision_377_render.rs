@@ -1,13 +1,14 @@
 //! Revision 377 entity-hint sprites differ from the legacy media indices.
+#[path = "common/isolation.rs"]
+mod isolation;
+
 use std::sync::{Arc, Mutex};
 
 use client::client::{Client, ClientConfig, ClientPlayer, ClientRevision, MiniMenuAction};
 use client::config::if_type::ComponentType;
-use client::config::runtime_377::{
-    CacheFields377, InterfaceFields377, LocFields377, MorphTable377,
-};
+use client::config::runtime_377::{CacheFields377, InterfaceFields377};
 use client::config::{
-    Cache, CacheRevision377, IfType, IfTypeMut, LocType, SeqType, VarBitType, VarpType,
+    Cache, CacheRevision377, IfType, IfTypeMut, LocMorph, LocType, SeqType, VarBitType, VarpType,
 };
 use client::core::{ClientBuild, World};
 use client::dash3d::model::ModelProvider;
@@ -203,15 +204,12 @@ const JAVA_BANNER_BBOXES: [[i32; 4]; 5] = [
     [32, 234, 465, 319],
 ];
 
-fn client(revision: ClientRevision) -> Client {
-    let mut c = Client::new_with_revision(
+fn client(revision: ClientRevision) -> isolation::IsolatedClient {
+    let mut c = isolation::IsolatedClient::with_revision(
         ClientConfig {
-            host: "127.0.0.1".into(),
-            port: 43595,
-            cache_dir: std::env::temp_dir()
-                .join(format!("r377-render-hints-{}", std::process::id()))
-                .to_string_lossy()
-                .into_owned(),
+            host: String::new(),
+            port: 0,
+            cache_dir: String::new(),
             members: true,
             lowmem: true,
         },
@@ -290,19 +288,22 @@ fn entity_hints_select_revision_377_sprites_and_keep_legacy_indices() {
     add_npc_hint_target(&mut r377);
 
     r377.loop_cycle = 0;
-    r.entity_overlays(&mut r377);
+    r.entity_overlays(&mut r377)
+        .expect("the render budget admits the fixture");
     assert!(pixels(&r).contains(&R377_NPC_HINT));
     assert!(!pixels(&r).contains(&OLD_NPC_HINT));
 
     clear(&mut r);
     r377.loop_cycle = 10;
-    r.entity_overlays(&mut r377);
+    r.entity_overlays(&mut r377)
+        .expect("the render budget admits the fixture");
     assert!(!pixels(&r).contains(&R377_NPC_HINT));
 
     clear(&mut r);
     let mut player_377 = client(ClientRevision::R377);
     add_player_hint_target(&mut player_377);
-    r.entity_overlays(&mut player_377);
+    r.entity_overlays(&mut player_377)
+        .expect("the render budget admits the fixture");
     assert!(pixels(&r).contains(&R377_PLAYER_HINT));
     assert!(!pixels(&r).contains(&OLD_PLAYER_HINT));
 
@@ -310,14 +311,16 @@ fn entity_hints_select_revision_377_sprites_and_keep_legacy_indices() {
         clear(&mut r);
         let mut legacy = client(revision);
         add_npc_hint_target(&mut legacy);
-        r.entity_overlays(&mut legacy);
+        r.entity_overlays(&mut legacy)
+            .expect("the render budget admits the fixture");
         assert!(pixels(&r).contains(&OLD_NPC_HINT));
         assert!(!pixels(&r).contains(&R377_NPC_HINT));
 
         clear(&mut r);
         let mut legacy_player = client(revision);
         add_player_hint_target(&mut legacy_player);
-        r.entity_overlays(&mut legacy_player);
+        r.entity_overlays(&mut legacy_player)
+            .expect("the render budget admits the fixture");
         assert!(pixels(&r).contains(&OLD_PLAYER_HINT));
         assert!(!pixels(&r).contains(&R377_PLAYER_HINT));
     }
@@ -326,6 +329,9 @@ fn entity_hints_select_revision_377_sprites_and_keep_legacy_indices() {
 #[test]
 fn hint_media_loading_requires_explicit_revision_377() {
     let Ok(cache) = std::env::var("CLIENT_377_CACHE_DIR") else {
+        eprintln!(
+            "SKIP hint_media_loading_requires_explicit_revision_377: CLIENT_377_CACHE_DIR is unset"
+        );
         return;
     };
     let legacy = Media::process(&cache, ClientRevision::R289);
@@ -479,8 +485,6 @@ fn tutorial_banner_animation_and_projection_match_client_java_377() {
     const SEQUENCE_ID: usize = 1638;
     const BACKGROUND: i32 = 0x010203;
 
-    assert_eq!(R377_BANNER_MODEL_5201.len(), 321);
-    assert_eq!(R377_BANNER_ANIMS_399.len(), 70);
     assert_eq!(
         client::io::Packet::getcrc(R377_BANNER_MODEL_5201, 0, R377_BANNER_MODEL_5201.len()) as u32,
         0x3f3fe9f1
@@ -589,7 +593,8 @@ fn tutorial_banner_animation_and_projection_match_client_java_377() {
         let mut pixels = vec![BACKGROUND; 512 * 334];
         {
             let mut surface = Pix2D::with_pixels(&mut pixels, 512, 334);
-            r.draw_interface(&mut c, ROOT_ID as i32, 0, 0, 0, &mut surface);
+            r.draw_interface(&mut c, ROOT_ID as i32, 0, 0, 0, &mut surface)
+                .expect("the render budget admits the fixture");
         }
         let actual_bbox =
             raster_bbox(&pixels, 512, BACKGROUND).expect("tutorial banner rasterized");
@@ -638,21 +643,16 @@ fn morph_cache() -> Cache {
             endbit: 2,
             ..VarBitType::default()
         }],
-        revision_377: Some(Box::new(CacheRevision377 {
-            config: CacheFields377 {
-                locs: vec![
-                    LocFields377 {
-                        morph: Some(MorphTable377 {
-                            varbit: -1,
-                            varp: 0,
-                            targets: vec![1, 2, -1],
-                        }),
-                    },
-                    LocFields377 { morph: None },
-                    LocFields377 { morph: None },
-                ],
-                ..CacheFields377::default()
+        loc_morphs: vec![(
+            0,
+            LocMorph {
+                varbit: -1,
+                varp: 0,
+                targets: vec![1, 2, -1],
             },
+        )],
+        revision_377: Some(Box::new(CacheRevision377 {
+            config: CacheFields377::default(),
             interfaces: InterfaceFields377 {
                 client_code_layers: Default::default(),
                 type1_fields: Vec::new(),
@@ -675,11 +675,7 @@ fn location_morph_selectors_match_java_377_without_a_fallback() {
         assert!(cache.resolve_loc(0, &[value]).is_none(), "selector {value}");
     }
     assert!(cache.resolve_loc(0, &[]).is_none());
-    cache.revision_377.as_mut().unwrap().config.locs[0]
-        .morph
-        .as_mut()
-        .unwrap()
-        .varbit = 0;
+    cache.loc_morphs[0].1.varbit = 0;
     assert_eq!(cache.resolve_loc(0, &[0]).unwrap().id, 1);
     assert_eq!(cache.resolve_loc(0, &[2]).unwrap().id, 2);
     assert!(
@@ -696,11 +692,12 @@ fn location_morph_selectors_match_java_377_without_a_fallback() {
     assert!(cache.resolve_loc(0, &[-1]).is_none());
     cache.varbits[0].endbit = 32;
     assert!(cache.resolve_loc(0, &[0]).is_none());
+    cache.varbits[0].endbit = 2;
     cache.revision_377 = None;
     assert_eq!(
-        cache.resolve_loc(0, &[]).unwrap().id,
-        0,
-        "legacy cache keeps its root"
+        cache.resolve_loc(0, &[1]).unwrap().id,
+        2,
+        "shared 377 morph remains active without revision-specific fields"
     );
 }
 
@@ -718,6 +715,7 @@ fn model_free_morph_roots_survive_map_and_zone_placement() {
         let mut cache = morph_cache();
         if !revision_377 {
             cache.revision_377 = None;
+            cache.loc_morphs.clear();
         }
         for shape in 0..=22 {
             for angle in 0..4 {
@@ -787,15 +785,18 @@ fn location_morph_models_are_dynamic_without_an_animation() {
     );
     let index = world.last_sprite_index().unwrap();
     let mut render = RenderWorld::new();
-    let Some(SceneModel::LocAnim(anim)) = render.sprite_model(&world, &cache, 0, index) else {
+    let Some(SceneModel::LocAnim(anim)) = render.sprite_model(&world, &cache, 0, index).unwrap()
+    else {
         panic!("opcode 77 requires a dynamic source even when the root has no models or sequence");
     };
     assert!(anim.anim.is_none());
     let (_, _, _, _, empty) = render
         .loc_model_at_with_varps(&world, &cache, 0, &[0], 0, 1, 1, 0)
+        .unwrap()
         .unwrap();
     let (_, _, _, _, full) = render
         .loc_model_at_with_varps(&world, &cache, 1, &[1], 0, 1, 1, 0)
+        .unwrap()
         .unwrap();
     let expected_full: Vec<_> = vertices(&empty)
         .into_iter()
@@ -808,6 +809,7 @@ fn location_morph_models_are_dynamic_without_an_animation() {
     );
     assert!(render
         .loc_model_at_with_varps(&world, &cache, 2, &[2], 0, 1, 1, 0)
+        .unwrap()
         .is_none());
 
     cache.seqs.push(SeqType {

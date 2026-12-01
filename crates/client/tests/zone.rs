@@ -1,3 +1,6 @@
+#[path = "common/isolation.rs"]
+mod isolation;
+
 use std::sync::Arc;
 
 use client::client::{Client, ClientBuild, ClientConfig};
@@ -39,7 +42,7 @@ fn rotate_x_axis_90_swaps_y_and_z() {
         point_x: Some(vec![0]),
         point_y: Some(vec![128]),
         point_z: Some(vec![0]),
-        ..Default::default()
+        ..Model::default()
     };
     m.rotate_x_axis(512); // 90° in 2048-circle; sin≈65536, cos≈0
     let y = m.point_y.as_ref().unwrap()[0];
@@ -210,11 +213,11 @@ fn get_wall_mut_none_on_empty_tile() {
     assert!(w.get_wall_mut(0, 1, 1).is_none());
 }
 
-fn client() -> Client {
-    Client::new(ClientConfig {
+fn client() -> isolation::IsolatedClient {
+    isolation::IsolatedClient::with_default_config(ClientConfig {
         host: "127.0.0.1".into(),
         port: 43594,
-        cache_dir: "/tmp".into(),
+        cache_dir: String::new(),
         members: true,
         lowmem: false,
     })
@@ -312,9 +315,10 @@ fn change_loc_unchecked_wall_straight_with_anim_sets_wall() {
     );
     // The animated model is materialised lazily on the render side.
     let mut rw = RenderWorld::new();
-    rw.resolve_tile(&world, &cache, 0, 0, 2, 2);
+    rw.resolve_tile(&world, &cache, 0, 0, 2, 2).unwrap();
     assert!(matches!(
-        rw.wall_model1(&world, &cache, 0, 0, 2, 2),
+        rw.wall_model1(&world, &cache, 0, 0, 2, 2)
+            .expect("unscoped wall lookup stays within its render budget"),
         Some(SceneModel::LocAnim(_))
     ));
 }
@@ -483,9 +487,11 @@ fn loc_anim_replaces_wall_model1() {
     assert_eq!(wall.h_ne, 300);
     assert_eq!(wall.h_nw, 400);
     let mut rw = RenderWorld::new();
-    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1);
+    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .unwrap();
     let SceneModel::LocAnim(anim) = rw
         .wall_model1(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .unwrap()
         .expect("model1 set")
     else {
         panic!("model1 should be LocAnim");
@@ -520,9 +526,11 @@ fn loc_anim_wall_door_animates_both_models() {
     assert_eq!(wall.anim_shape, 2);
     assert_eq!(wall.anim_angle, 0);
     let mut rw = RenderWorld::new();
-    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1);
+    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .unwrap();
     let SceneModel::LocAnim(m1) = rw
         .wall_model1(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .unwrap()
         .expect("model1 set")
     else {
         panic!("model1 should be LocAnim");
@@ -530,6 +538,7 @@ fn loc_anim_wall_door_animates_both_models() {
     let (m1_shape, m1_angle) = (m1.shape, m1.angle);
     let SceneModel::LocAnim(m2) = rw
         .wall_model2(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .unwrap()
         .expect("model2 set")
     else {
         panic!("model2 should be LocAnim");
@@ -564,13 +573,16 @@ fn loc_anim_door_packet_overrides_non_door_placement() {
     let wall = c.world.get_wall(0, 1, 1).expect("wall present");
     assert_eq!(wall.anim_shape, 2);
     let mut rw = RenderWorld::new();
-    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1);
+    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .unwrap();
     let m1_anim = matches!(
-        rw.wall_model1(&c.world, &c.cache, c.loop_cycle, 0, 1, 1),
+        rw.wall_model1(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+            .expect("unscoped wall lookup stays within its render budget"),
         Some(SceneModel::LocAnim(_))
     );
     let m2_anim = matches!(
-        rw.wall_model2(&c.world, &c.cache, c.loop_cycle, 0, 1, 1),
+        rw.wall_model2(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+            .expect("unscoped wall lookup stays within its render budget"),
         Some(SceneModel::LocAnim(_))
     );
     assert!(m1_anim, "model1 must animate");
@@ -589,6 +601,10 @@ fn loc_anim_wall_decor_uses_tile_xz() {
     c.scene_state = 2;
     c.ingame = true;
     c.zone_update_x = 0;
+    c.groundh[0][2][5] = 100;
+    c.groundh[0][3][5] = 200;
+    c.groundh[0][3][6] = 300;
+    c.groundh[0][2][6] = 400;
     c.zone_update_z = 0;
     c.world
         .set_decor(0, 2, 5, 0, 0, 0, 0x40000000, 0, 0, 0, 0, 0, 0, 0);
@@ -602,10 +618,17 @@ fn loc_anim_wall_decor_uses_tile_xz() {
     assert_eq!(decor.anim_seq, 0);
     assert_eq!(decor.anim_shape, 4);
     assert_eq!(decor.anim_angle, 0);
+    // J274 Client.java:5606-5610,5626 keeps all four tile heights distinct.
+    assert_eq!(
+        (decor.h_sw, decor.h_se, decor.h_ne, decor.h_nw),
+        (100, 200, 300, 400)
+    );
     let mut rw = RenderWorld::new();
-    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 2, 5);
+    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 2, 5)
+        .unwrap();
     let model = rw
         .decor_model(&c.world, &c.cache, c.loop_cycle, 0, 2, 5)
+        .unwrap()
         .expect("decor model set");
     assert!(matches!(model, SceneModel::LocAnim(_)));
 }
@@ -637,6 +660,7 @@ fn loc_anim_scene_remaps_shape_11_to_10() {
     let mut rw = RenderWorld::new();
     let SceneModel::LocAnim(anim) = rw
         .sprite_model(&c.world, &c.cache, c.loop_cycle, index)
+        .unwrap()
         .expect("sprite model set")
     else {
         panic!("sprite model should be LocAnim");
@@ -664,9 +688,11 @@ fn loc_anim_ground_decor_model() {
     assert_eq!(gd.anim_seq, 0);
     assert_eq!(gd.anim_shape, 22);
     let mut rw = RenderWorld::new();
-    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1);
+    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .unwrap();
     let SceneModel::LocAnim(anim) = rw
         .gd_model(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .unwrap()
         .expect("gd model set")
     else {
         panic!("gd model should be LocAnim");
@@ -696,6 +722,30 @@ fn loc_anim_out_of_range_shape_does_not_panic() {
     assert!(c.ingame);
     // The out-of-range shape skipped the apply: no anim override recorded.
     assert_eq!(c.world.get_wall(0, 1, 1).unwrap().anim_seq, -1);
+}
+
+#[test]
+fn loc_anim_rejects_the_103_edge_like_java() {
+    let _r = Renderer::new(false);
+    for (zone_x, zone_z, tile, x, z) in [(96, 48, 0x73, 103, 51), (48, 96, 0x37, 51, 103)] {
+        let mut c = client();
+        c.ingame = true;
+        c.zone_update_x = zone_x;
+        c.zone_update_z = zone_z;
+        c.world
+            .set_decor(0, x, z, 0, 0, 0, 0x40000000, 0, 0, 0, 0, 0, 0, 0);
+        let mut p = Packet::alloc(0);
+        p.p1(tile);
+        p.p1(0x10); // shape 4 → WALL_DECOR
+        p.p2(0);
+        p.pos = 0;
+        c.handle_packet(ServerProt::LOC_ANIM, &mut p);
+        assert_eq!(
+            c.world.get_decor(0, x, z).unwrap().anim_seq,
+            -1,
+            "J274 Client.java:5606 accepts only x,z < 103"
+        );
+    }
 }
 
 /// No wall on the tile → LOC_ANIM is a no-op (bytes consumed, no panic).

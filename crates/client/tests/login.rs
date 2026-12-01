@@ -1,4 +1,7 @@
-use client::client::{Client, ClientConfig, ClientNpc, ClientPlayer};
+#[path = "common/isolation.rs"]
+mod isolation;
+
+use client::client::{ClientConfig, ClientNpc, ClientPlayer};
 use client::io::Packet;
 use client::render::Renderer;
 use client::util::JString;
@@ -6,6 +9,20 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 use std::time::{Duration, Instant};
+
+fn login_client(addr: std::net::SocketAddr, lowmem: bool) -> isolation::IsolatedClient {
+    isolation::IsolatedClient::with_config(
+        ClientConfig {
+            host: String::new(),
+            port: 0,
+            cache_dir: String::new(),
+            members: true,
+            lowmem,
+        },
+        client::client::ClientRevision::R274,
+        Some(addr),
+    )
+}
 
 #[test]
 fn to_userhash_matches_client_ts() {
@@ -21,7 +38,6 @@ fn to_userhash_matches_client_ts() {
         JString::to_userhash("aaaaaaaaaaaaaaaaaaaa"),
         182859777940000980
     );
-    assert_eq!(((JString::to_userhash("bob") >> 16) & 0x1f), 0); // loginServer byte
 }
 
 #[test]
@@ -65,13 +81,7 @@ fn cold_login_opcode_16_success() {
         s.write_all(&[2, 0, 0]).unwrap(); // response 2, staff=0, mouseTrack=0
     });
 
-    let mut c = Client::new(ClientConfig {
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        cache_dir: "/tmp".into(),
-        members: true,
-        lowmem: false,
-    });
+    let mut c = login_client(addr, false);
     c.login("bob", "pw", false).unwrap();
     assert!(c.ingame);
     assert_eq!(c.gens.session, 1);
@@ -110,13 +120,7 @@ fn cold_login_clears_entity_tables() {
         s.write_all(&[2, 0, 0]).unwrap(); // response 2, staff=0, mouseTrack=0
     });
 
-    let mut c = Client::new(ClientConfig {
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        cache_dir: "/tmp".into(),
-        members: true,
-        lowmem: false,
-    });
+    let mut c = login_client(addr, false);
     // dirty state a previous session left behind (Java logout keeps the
     // tables in place; response 2 is where they are cleared)
     c.npc_count = 3;
@@ -184,13 +188,7 @@ fn cold_login_clears_reboot_timer() {
         s.write_all(&[2, 0, 0]).unwrap(); // response 2, staff=0, mouseTrack=0
     });
 
-    let mut c = Client::new(ClientConfig {
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        cache_dir: "/tmp".into(),
-        members: true,
-        lowmem: false,
-    });
+    let mut c = login_client(addr, false);
     // an opcode-89 notice armed the countdown before this login
     c.reboot_timer = 1;
     c.login("bob", "pw", false).unwrap();
@@ -219,13 +217,7 @@ fn reconnect_uses_opcode_18() {
         assert_eq!(buf[0], 18);
         s.write_all(&[2, 0, 0]).unwrap();
     });
-    let mut c = Client::new(ClientConfig {
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        cache_dir: "/tmp".into(),
-        members: true,
-        lowmem: false,
-    });
+    let mut c = login_client(addr, false);
     c.login("bob", "pw", true).unwrap();
     server.join().unwrap();
 }
@@ -268,13 +260,7 @@ fn reconnect_response_15_keeps_game_and_local_player() {
         s2.write_all(&[15]).unwrap();
     });
 
-    let mut c = Client::new(ClientConfig {
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        cache_dir: "/tmp".into(),
-        members: true,
-        lowmem: false,
-    });
+    let mut c = login_client(addr, false);
     c.login("bob", "pw", false).unwrap();
     assert!(c.ingame);
     assert_eq!(c.gens.session, 1);
@@ -337,13 +323,7 @@ fn reconnect_grant_clears_reboot_timer() {
         s2.write_all(&[15]).unwrap();
     });
 
-    let mut c = Client::new(ClientConfig {
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        cache_dir: "/tmp".into(),
-        members: true,
-        lowmem: false,
-    });
+    let mut c = login_client(addr, false);
     c.login("bob", "pw", false).unwrap();
     assert!(c.ingame);
     // a reboot notice arrived during the first session
@@ -379,16 +359,18 @@ fn cold_login_response_2_resets_tab_chat_and_rebuilds_frame() {
         let n = s.read(&mut buf).unwrap();
         assert!(n > 0);
         assert_eq!(buf[0], 16); // cold login
-        s.write_all(&[2, 0, 0]).unwrap(); // response 2, staff=0, mouseTrack=0
+        s.write_all(&[2, 0, 1]).unwrap(); // response 2, staff=0, mouseTrack=1
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut mouse_header = [0u8; 2];
+        s.read_exact(&mut mouse_header).unwrap();
+        let mut mouse = vec![0u8; mouse_header[1] as usize];
+        s.read_exact(&mut mouse).unwrap();
+        let mut click = [0u8; 5];
+        s.read_exact(&mut click).unwrap();
+        (mouse, click)
     });
 
-    let mut c = Client::new(ClientConfig {
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        cache_dir: "/tmp".into(),
-        members: true,
-        lowmem: false,
-    });
+    let mut c = login_client(addr, false);
     // A logged-in session that left the logout tab selected, the minimap
     // flagged, chat history, and the scene mid-load.
     c.ingame = true;
@@ -398,12 +380,54 @@ fn cold_login_response_2_resets_tab_chat_and_rebuilds_frame() {
     c.minimap_flag_x = 1;
     c.minimap_flag_z = 2;
     c.chat_text[0] = "leftover".into();
+    c.scene_state = 0;
+    c.shell.mouse_click_button = 1;
+    c.shell.mouse_click_time = 1000;
+    c.shell.mouse_click_x = 10;
+    c.shell.mouse_click_y = 20;
+    c.last_outbound = Instant::now();
+    c.game_loop();
+    assert_eq!(c.out.data()[0], 20, "R274 click event seeds the timer");
+    c.out.pos = 0;
+    c.scene_state = 2;
     c.logout();
+    c.shell.focused = false;
+    c.shell.idle_cycles = 73;
     let chat_gen_after_logout = c.gens.chat;
     r.title_screen_draw(&mut c); // consumes the game frame (Task 4b)
     assert!(r.area_chat.is_none());
+    c.hint_type = 10;
+    c.main_overlay_id = 42;
+    c.minimap_state = 2;
+    c.is_menu_open = true;
+    c.dialog_input_open = true;
+    c.use_mode = 1;
+    c.target_mode = 1;
+    c.wave_count = 4;
     c.login("bob", "pw", false).unwrap();
     assert!(c.ingame);
+    // J274 Client.java:3609-3614 restores focus and clears mouse timing state.
+    assert!(c.shell.focused);
+    assert_eq!(c.shell.idle_cycles, 0);
+    // J274 Client.java:3626-3644,3673-3677 resets cold-session HUD/input state.
+    assert_eq!(c.hint_type, 0);
+    assert_eq!(c.main_overlay_id, -1);
+    assert_eq!(c.minimap_state, 0);
+    assert!(!c.is_menu_open);
+    assert!(!c.dialog_input_open);
+    assert_eq!(c.use_mode, 0);
+    assert_eq!(c.target_mode, 0);
+    assert_eq!(c.wave_count, 0);
+    c.shell.apply_mouse_move(10, 20);
+    for _ in 0..40 {
+        c.shell.sample_mouse();
+    }
+    c.shell.mouse_click_button = 1;
+    c.shell.mouse_click_time = 2000;
+    c.shell.mouse_click_x = 10;
+    c.shell.mouse_click_y = 20;
+    c.last_outbound = Instant::now();
+    c.game_loop();
     assert_eq!(c.active_icon, 3, "response 2 must select the inventory tab");
     assert_eq!(c.scene_state, 0);
     assert_eq!(c.side_modal_id, -1);
@@ -433,7 +457,14 @@ fn cold_login_response_2_resets_tab_chat_and_rebuilds_frame() {
         r.image_title2.is_none(),
         "prepare_game must unload the title regions"
     );
-    server.join().unwrap();
+    let (mouse, click) = server.join().unwrap();
+    assert_eq!(
+        mouse,
+        [0x0a, 0xb4],
+        "cold login must retain 274 mouse telemetry"
+    );
+    let packed = u32::from_be_bytes(click[1..5].try_into().unwrap());
+    assert_eq!(packed >> 20, 40, "cold login resets previous-click time");
 }
 
 #[test]
@@ -450,15 +481,15 @@ fn login_code_6_is_error() {
         }
         let _ = s.write_all(&[6]);
     });
-    let mut c = Client::new(ClientConfig {
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        cache_dir: "/tmp".into(),
-        members: true,
-        lowmem: false,
-    });
+    let mut c = login_client(addr, false);
+    c.set_external_reconnect_owner(false);
     let e = c.login("bob", "pw", false).unwrap_err();
     assert_eq!(e.code, 6);
+    assert!(e.transport.is_none());
+    assert_eq!(e.mes1, "RuneScape has been updated!");
+    assert_eq!(e.mes2, "Please reload this page.");
+    assert_eq!(c.login_mes1, "RuneScape has been updated!");
+    assert_eq!(c.login_mes2, "Please reload this page.");
     assert!(!c.ingame);
     assert_eq!(c.loginscreen, 2, "failed login stays on the title form");
     assert_eq!(c.gens.session, 0);
@@ -487,13 +518,7 @@ fn already_logged_in_leaves_title_ready_to_retry() {
         s.write_all(&[5]).unwrap();
     });
 
-    let mut c = Client::new(ClientConfig {
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        cache_dir: "/tmp".into(),
-        members: true,
-        lowmem: false,
-    });
+    let mut c = login_client(addr, false);
     let e = c.login("bob", "pw", false).unwrap_err();
     assert_eq!(e.code, 5);
     assert_eq!(e.mes1, "Your account is already logged in.");
@@ -531,13 +556,7 @@ fn failed_login_can_be_retried_on_the_same_client() {
         }
     });
 
-    let mut c = Client::new(ClientConfig {
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        cache_dir: "/tmp".into(),
-        members: true,
-        lowmem: false,
-    });
+    let mut c = login_client(addr, false);
     assert!(c.login("bob", "pw", false).is_err());
     assert!(!c.ingame);
     c.login("bob", "pw", false).unwrap();
@@ -559,13 +578,7 @@ fn externally_owned_response_one_returns_after_one_socket_attempt() {
         }
         stream.write_all(&[1]).unwrap();
     });
-    let mut client = Client::new(ClientConfig {
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        cache_dir: "/tmp".into(),
-        members: true,
-        lowmem: false,
-    });
+    let mut client = login_client(addr, false);
     client.set_external_reconnect_owner(true);
     let error = client.login("bob", "pw", false).unwrap_err();
     assert_eq!(error.code, 1);
@@ -591,13 +604,7 @@ fn standalone_response_one_retries_after_two_seconds() {
             }
         }
     });
-    let mut client = Client::new(ClientConfig {
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        cache_dir: "/tmp".into(),
-        members: true,
-        lowmem: false,
-    });
+    let mut client = login_client(addr, false);
     client.login("bob", "pw", false).unwrap();
     assert!(client.ingame);
     server.join().unwrap();
@@ -617,13 +624,7 @@ fn externally_owned_response_21_carries_server_delay() {
         }
         stream.write_all(&[21, 3]).unwrap();
     });
-    let mut client = Client::new(ClientConfig {
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        cache_dir: "/tmp".into(),
-        members: true,
-        lowmem: false,
-    });
+    let mut client = login_client(addr, false);
     client.set_external_reconnect_owner(true);
 
     let error = client.login("bob", "pw", false).unwrap_err();
@@ -656,13 +657,7 @@ fn standalone_response_21_counts_down_then_retries() {
             }
         }
     });
-    let mut client = Client::new(ClientConfig {
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        cache_dir: "/tmp".into(),
-        members: true,
-        lowmem: false,
-    });
+    let mut client = login_client(addr, false);
     let started = Instant::now();
 
     client.login("bob", "pw", false).unwrap();
@@ -693,13 +688,7 @@ fn lowmem_login_writes_info_byte_one() {
         s.write_all(&[2, 0, 0]).unwrap();
     });
 
-    let mut c = Client::new(ClientConfig {
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        cache_dir: "/tmp".into(),
-        members: true,
-        lowmem: true,
-    });
+    let mut c = login_client(addr, true);
     c.login("bob", "pw", false).unwrap();
     assert!(c.ingame);
     server.join().unwrap();

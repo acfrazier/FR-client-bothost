@@ -1,26 +1,63 @@
 // Minimenu chrome: `open_menu` clamps the menu into the panel holding the
 // click (0 viewport, 1 side, 2 chat) and sizes it to the widest option.
 // World picks: `add_world_options` fills the menu from `pix3d` picks.
-// The /tmp cache has no packs, so `Client::new` falls back to
-// `Cache::default()` and never touches the network (the /crc fetch on
-// 127.0.0.1 is refused instantly).
+// Every fixture owns an empty cache and uses a closed loopback origin, so
+// initialization cannot observe machine-local cache data or an engine `/crc`.
+#[path = "common/isolation.rs"]
+mod isolation;
+
+use isolation::IsolatedClient;
 use std::sync::Arc;
 
-use client::client::{Client, ClientConfig, MiniMenuAction};
+use client::client::{Client, ClientRevision, MiniMenuAction};
 use client::config::if_type::{ButtonType, ComponentType, IfType, IfTypeMut};
-use client::config::{LocType, NpcType, ObjType};
+use client::config::{Cache, LocType, NpcType, ObjType};
 use client::dash3d::{ClientEntity, ClientNpc, ClientObj, ClientPlayer};
 use client::datastruct::LinkList;
+use client::io::{synthetic_jag, JagFile};
 use client::render::Renderer;
 
-fn client() -> Client {
-    Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: "/tmp".into(),
-        members: true,
-        lowmem: false,
-    })
+fn client() -> IsolatedClient {
+    client_with_revision(ClientRevision::R274)
+}
+
+fn client_with_revision(revision: ClientRevision) -> IsolatedClient {
+    IsolatedClient::new(revision, None)
+}
+
+fn client_for(revision: ClientRevision) -> IsolatedClient {
+    client_with_revision(revision)
+}
+
+fn multiloc_cache() -> Cache {
+    fn named_loc(name: &str) -> Vec<u8> {
+        let mut data = vec![2];
+        data.extend_from_slice(name.as_bytes());
+        data.extend_from_slice(&[10, 0]);
+        data
+    }
+
+    let mut root = vec![77, 0, 0, 2, 0, 1, 0, 2, 0xff, 0xff, 2];
+    root.extend_from_slice(b"Root after opcode 77");
+    root.extend_from_slice(&[10, 0]);
+    let records = [root, named_loc("Closed form"), named_loc("Open form")];
+    let mut loc_data = Vec::new();
+    let mut loc_index = Vec::new();
+    loc_data.extend_from_slice(&(records.len() as u16).to_be_bytes());
+    loc_index.extend_from_slice(&(records.len() as u16).to_be_bytes());
+    for record in &records {
+        loc_index.extend_from_slice(&(record.len() as u16).to_be_bytes());
+        loc_data.extend_from_slice(record);
+    }
+    let varbit_data = [0, 1, 1, 0, 0, 1, 2, 0];
+    let varp_data = [0, 1, 0];
+    let jag = synthetic_jag(&[
+        ("loc.dat", loc_data.as_slice()),
+        ("loc.idx", loc_index.as_slice()),
+        ("varbit.dat", &varbit_data),
+        ("varp.dat", &varp_data),
+    ]);
+    Cache::unpack(&JagFile::new(jag))
 }
 
 #[test]
@@ -169,13 +206,13 @@ fn add_world_options_walk_when_idle() {
     assert_eq!(c.menu_param_c[1], 80);
 }
 
-/// A picked loc (entity 2) shows its ops and Examine once `world.type_code2`
-/// resolves the tile. `add_scenery` plants a sprite with the same typecode
-/// so the real `World::type_code2` answers >= 0 (no loc fixture needed).
+/// A picked single-form R289 loc lists its ops and Examine after
+/// `world.type_code2` resolves the tile. The Examine action must print its
+/// local chat text from the same loc id that the menu stores.
 #[test]
-fn add_world_options_loc_examine_from_pick() {
+fn r289_examine_uses_single_form_loc() {
     let _r = Renderer::new(false);
-    let mut c = client();
+    let mut c = client_for(ClientRevision::R289);
     c.menu_num_entries = 1;
     // typecode: entity 2, typeId 1, x=10, z=12
     let type_id = 1i32;
@@ -195,6 +232,7 @@ fn add_world_options_loc_examine_from_pick() {
             .push(LocType::default());
     }
     Arc::get_mut(&mut c.cache).unwrap().locs[1].name = "Tree".into();
+    Arc::get_mut(&mut c.cache).unwrap().locs[1].id = type_id;
     Arc::get_mut(&mut c.cache).unwrap().locs[1].op =
         vec![Some("Chop".into()), None, None, None, None];
     c.world
@@ -215,7 +253,52 @@ fn add_world_options_loc_examine_from_pick() {
         .iter()
         .position(|&a| a == MiniMenuAction::OP_LOC6)
         .unwrap();
-    assert_eq!(c.menu_param_a[examine], typecode);
+    assert_eq!(c.menu_param_a[examine], type_id << 14);
+    c.doAction(examine as i32);
+    assert_eq!(c.chat_type[0], 0);
+    assert_eq!(c.chat_text[0], "It's a Tree.");
+}
+
+#[test]
+fn r289_loc_opcode_77_consumes_payload_and_resolves_varbit_forms() {
+    let cache = multiloc_cache();
+
+    assert_eq!(cache.locs[0].name, "Root after opcode 77");
+    assert!(cache.loc_has_morph(0));
+    assert!(!cache.loc_has_morph(1));
+    assert_eq!(cache.resolve_loc(0, &[0]).unwrap().id, 1);
+    assert_eq!(cache.resolve_loc(0, &[2]).unwrap().id, 2);
+    assert!(cache.resolve_loc(0, &[4]).is_none());
+}
+
+#[test]
+fn r289_examine_uses_the_selected_multiloc_form() {
+    let _renderer = Renderer::new(false);
+    let mut c = client_for(ClientRevision::R289);
+    c.cache = Arc::new(multiloc_cache());
+    c.var.resize(1, 0);
+    c.var[0] = 2;
+    c.menu_num_entries = 1;
+
+    let (x, z) = (10, 12);
+    let root_id = 0;
+    let typecode = (2 << 29) | (root_id << 14) | (z << 7) | x;
+    c.pick_count = 1;
+    c.pick_typecodes[0] = typecode;
+    c.world
+        .add_scenery(0, x, z, 0, typecode, 0, 1, 1, 0, 0, 0, 0, 0);
+    assert!(c.world.type_code2(0, x, z, typecode) >= 0);
+
+    c.add_world_options();
+
+    let examine = (0..c.menu_num_entries as usize)
+        .find(|&i| c.menu_action[i] == MiniMenuAction::OP_LOC6)
+        .expect("Examine option");
+    assert_eq!(c.menu_option[examine], "Examine @cya@Open form");
+    assert_eq!(c.menu_param_a[examine], 2 << 14);
+    c.doAction(examine as i32);
+    assert_eq!(c.chat_type[0], 0);
+    assert_eq!(c.chat_text[0], "It's a Open form.");
 }
 
 /// A picked npc (entity 1) lists its non-attack ops, then Attack with a
@@ -339,6 +422,38 @@ fn add_world_options_player_ops_from_pick() {
         .position(|&a| a == MiniMenuAction::WALK)
         .unwrap();
     assert_eq!(c.menu_option[walk], "Walk here @whi@Bob@or1@ (level-12)");
+}
+
+#[test]
+fn player_attack_priority_respects_nonzero_teams() {
+    for revision in [ClientRevision::R289, ClientRevision::R377] {
+        for (local_team, target_team, target_level, expected_priority) in [
+            (1, 1, 1, MiniMenuAction::_PRIORITY),
+            (1, 2, 99, 0),
+            (0, 2, 99, MiniMenuAction::_PRIORITY),
+        ] {
+            let mut c = client_with_revision(revision);
+            c.menu_num_entries = 0;
+            let mut local = ClientPlayer::at(5, 5);
+            local.combat_level = 10;
+            local.team = local_team;
+            c.local_player = Some(local);
+            let mut target = ClientPlayer::at(6, 6);
+            target.combat_level = target_level;
+            target.team = target_team;
+            c.players[9] = Some(Box::new(target));
+            c.player_op[0] = Some("Attack".into());
+
+            c.add_player_options(9, 0, 0);
+
+            assert_eq!(
+                c.menu_action[0],
+                expected_priority + MiniMenuAction::OP_PLAYER1,
+                "{revision:?}: local team {local_team}, target team {target_team}, \
+                 target combat level {target_level}"
+            );
+        }
+    }
 }
 
 /// A picked obj tile (entity 3) iterates the ground list tail->prev, with
@@ -971,7 +1086,8 @@ fn left_click_on_open_menu_row_fires_option_and_closes() {
     assert!(c.is_menu_open);
     // row 1 band: option_y = menu_y + 31, click within option_y - 13 .. + 3
     // (menu_y + 23 lands at shifted click_y menu_y + 19, inside the band)
-    c.shell.apply_mouse_down(1, 100, c.menu_y + 23);
+    let click_y = c.menu_y + 23;
+    c.shell.apply_mouse_down(1, 100, click_y);
     c.shell.latch_click();
     c.mouse_loop();
     assert!(!c.is_menu_open);

@@ -6,16 +6,23 @@
 use std::sync::{Mutex, OnceLock};
 
 use crate::config::Cache;
+use crate::dash3d::model::RenderModel;
 use crate::dash3d::{AnimFrame, ClientPlayer, Model};
 use crate::datastruct::LruCache;
 use crate::io::{JagFile, Packet};
+use crate::render::budget::{ByteBudget, RenderLimit};
 
 // Process-wide by design: an LRU of decoded, immutable models shared by
 // every client (the TS `IfType.modelCache` static). Cache bookkeeping, not
 // per-client draw state; eviction is LRU so clients only contend on the lock.
-fn model_cache() -> &'static Mutex<LruCache<Model>> {
-    static CACHE: OnceLock<Mutex<LruCache<Model>>> = OnceLock::new();
+fn model_cache() -> &'static Mutex<LruCache<RenderModel>> {
+    static CACHE: OnceLock<Mutex<LruCache<RenderModel>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(LruCache::new(30)))
+}
+
+#[cfg(feature = "render-test-hooks")]
+pub fn render_test_cache_layout() -> Option<super::RenderTestCacheLayout> {
+    super::render_test_cache_layout::<Model>(30)
 }
 
 /// `ComponentType` const enum from client-ts.
@@ -169,6 +176,8 @@ pub struct IfTypeMut {
     pub model1_id: i32,
     pub model_xan: i32,
     pub model_yan: i32,
+    /// Java 377 field700: signed x/y angular speeds packed into one int.
+    pub model_rotation: i32,
     pub model_zoom: i32,
     pub model_anim: i32,
     pub graphic_name: String,
@@ -195,6 +204,7 @@ pub struct IfTypeView<'a> {
     pub model1_id: i32,
     pub model_xan: i32,
     pub model_yan: i32,
+    pub model_rotation: i32,
     pub model_zoom: i32,
     pub model_anim: i32,
     pub graphic_name: &'a str,
@@ -220,6 +230,7 @@ impl<'a> IfTypeView<'a> {
             model1_id: m.model1_id,
             model_xan: m.model_xan,
             model_yan: m.model_yan,
+            model_rotation: m.model_rotation,
             model_zoom: m.model_zoom,
             model_anim: m.model_anim,
             graphic_name: &m.graphic_name,
@@ -255,6 +266,7 @@ pub struct IfTypeOwned {
     pub model1_id: i32,
     pub model_xan: i32,
     pub model_yan: i32,
+    pub model_rotation: i32,
     pub model_zoom: i32,
     pub model_anim: i32,
     pub graphic_name: String,
@@ -287,6 +299,7 @@ impl From<&IfTypeView<'_>> for IfTypeOwned {
             model1_id: v.model1_id,
             model_xan: v.model_xan,
             model_yan: v.model_yan,
+            model_rotation: v.model_rotation,
             model_zoom: v.model_zoom,
             model_anim: v.model_anim,
             graphic_name: v.graphic_name.to_string(),
@@ -586,7 +599,7 @@ impl IfType {
         {
             let mut model_cache = model_cache().lock().unwrap();
             if let Some(model) = model_cache.find(key) {
-                return Some(model.clone());
+                return Some(model.as_ref().clone());
             }
         }
 
@@ -611,9 +624,57 @@ impl IfType {
         };
 
         if let Some(model) = &model {
-            model_cache().lock().unwrap().put(model.clone(), key);
+            model_cache().lock().unwrap().put(model.clone().into(), key);
         }
         model
+    }
+
+    pub fn try_get_model_for_render(
+        cache: &Cache,
+        local_player: Option<&ClientPlayer>,
+        r#type: i32,
+        id: i32,
+        budget: &ByteBudget,
+    ) -> Result<Option<RenderModel>, RenderLimit> {
+        let key = ((r#type as i64) << 16) + id as i64;
+        {
+            let mut model_cache = model_cache().lock().unwrap();
+            if let Some(model) = model_cache.find(key) {
+                return model.try_clone_for_render(budget).map(Some);
+            }
+        }
+
+        let model = match r#type {
+            1 => Model::try_load_for_render(id, budget)?,
+            2 => {
+                if (id as usize) < cache.npcs.len() {
+                    cache.npc(id as usize).try_get_head_for_render(budget)?
+                } else {
+                    None
+                }
+            }
+            3 => match local_player {
+                Some(player) => player.try_get_head_model_for_render(cache, budget)?,
+                None => None,
+            },
+            4 => {
+                if (id as usize) < cache.objs.len() {
+                    cache
+                        .obj(id as usize)
+                        .try_get_model_unlit_for_render(cache, 50, budget)?
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        if let Some(model) = &model {
+            let cache_budget = crate::dash3d::model_source::shared_model_budget(budget);
+            let cached = model.try_clone_for_render(&cache_budget)?;
+            model_cache().lock().unwrap().put(cached, key);
+        }
+        Ok(model)
     }
 
     /// `cacheModel(model, type, id)` from IfType.ts 424-430: clear the whole
@@ -625,7 +686,7 @@ impl IfType {
         let mut model_cache = model_cache().lock().unwrap();
         model_cache.clear();
         if r#type != 4 {
-            model_cache.put(model, ((r#type as i64) << 16) + id as i64);
+            model_cache.put(model.into(), ((r#type as i64) << 16) + id as i64);
         }
     }
 }
@@ -674,6 +735,59 @@ impl IfTypeView<'_> {
         }
         tmp.calculate_normals(64, 768, -50, -10, -50, true);
         Some(tmp)
+    }
+
+    pub fn try_get_temp_model_for_render(
+        &self,
+        cache: &Cache,
+        local_player: Option<&ClientPlayer>,
+        primary: i32,
+        secondary: i32,
+        active: bool,
+        budget: &ByteBudget,
+    ) -> Result<Option<RenderModel>, RenderLimit> {
+        let Some(base) = IfType::try_get_model_for_render(
+            cache,
+            local_player,
+            if active {
+                self.model2_type
+            } else {
+                self.model1_type
+            },
+            if active {
+                self.model2_id
+            } else {
+                self.model1_id
+            },
+            budget,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        if primary == -1 && secondary == -1 && base.face_colour.is_none() {
+            return Ok(Some(base));
+        }
+
+        let mut tmp = Model::try_copy_for_anim(
+            &base,
+            true,
+            AnimFrame::animate_transparencies(primary)
+                && AnimFrame::animate_transparencies(secondary),
+            false,
+            budget,
+        )?;
+        if primary != -1 || secondary != -1 {
+            tmp.try_prepare_anim_for_render(budget)?;
+        }
+        if primary != -1 {
+            tmp.animate(primary);
+        }
+        if secondary != -1 {
+            tmp.animate(secondary);
+        }
+        tmp.try_calculate_normals_for_render(64, 768, -50, -10, -50, true, budget)?;
+        Ok(Some(tmp))
     }
 }
 

@@ -1,7 +1,6 @@
-//! Standalone revision-377 runtime for captured Fairy Ring tutorial and mainland packets.
-//! Decode and resource validation finish before application. Unsupported families
-//! fail closed; none can enter a 274/289 wire handler. Java anchors are the
-//! corresponding `readPacket`, entity-info, and interface packet handlers.
+//! Revision-377 runtime for every decoded Java inbound operation.
+//! Decode and resource validation finish before application. Unknown packets
+//! fail closed; none can enter a 274/289 wire handler.
 use super::*;
 use crate::client::packet_377::{
     decode_packet_377,
@@ -69,73 +68,6 @@ impl Client {
         payload: &mut Packet,
     ) -> Result<(), String> {
         let opcode = u8::try_from(opcode).map_err(|_| "377 opcode outside byte range")?;
-        // Java login, tutorial and captured mainland interaction cohort.
-        if !matches!(
-            opcode,
-            2 | 5
-                | 6
-                | 10
-                | 13
-                | 21
-                | 26
-                | 29
-                | 40
-                | 49
-                | 50
-                | 58
-                | 59
-                | 61
-                | 63
-                | 71
-                | 75
-                | 82
-                | 88
-                | 90
-                | 106
-                | 107
-                | 109
-                | 113
-                | 115
-                | 121
-                | 125
-                | 126
-                | 128
-                | 134
-                | 142
-                | 148
-                | 152
-                | 156
-                | 157
-                | 158
-                | 159
-                | 162
-                | 166
-                | 174
-                | 181
-                | 182
-                | 183
-                | 186
-                | 199
-                | 200
-                | 201
-                | 206
-                | 208
-                | 218
-                | 219
-                | 220
-                | 222
-                | 226
-                | 232
-                | 233
-                | 238
-                | 249
-                | 251
-                | 255
-        ) {
-            return Err(format!(
-                "377 packet {opcode}: outside captured runtime cohort"
-            ));
-        }
         let end = payload.frame_end().unwrap_or(payload.length());
         if end > payload.length() {
             return Err("377 frame exceeds payload storage".into());
@@ -202,29 +134,8 @@ impl Client {
             {
                 return Err("377 tab exceeds runtime capacity".into())
             }
-            O::Zone(frame)
-                if !(0..4).contains(&self.minusedlevel)
-                    || frame.operations().iter().any(|op| {
-                        !matches!(
-                            op,
-                            Z::LocAddChange { .. }
-                                | Z::LocDel { .. }
-                                | Z::ObjAdd { .. }
-                                | Z::ObjDel { .. }
-                                | Z::ObjCount { .. }
-                                | Z::ObjectReveal { .. }
-                                | Z::MapProjAnim { .. }
-                                | Z::MapAnim { .. }
-                                | Z::LocAnim { .. }
-                        )
-                    }) =>
-            {
-                return Err(format!(
-                    "377 zone outside mainland location/object/animation cohort: {frame:?}"
-                ))
-            }
-            O::Rebuild(Rebuild377::Instance { .. }) => {
-                return Err("377 instance rebuild not in captured cohort".into())
+            O::Zone(_) if !(0..4).contains(&self.minusedlevel) => {
+                return Err("377 zone plane outside runtime capacity".into())
             }
             O::Interface(I::SetPlayerHead { .. }) if self.local_player.is_none() => {
                 return Err("377 player dialogue head without local player".into())
@@ -279,6 +190,17 @@ impl Client {
         }
     }
 
+    /// Java 377 Client.java:4583-4591 restores the ordinary game frame.
+    pub(super) fn clear_fullscreen_interfaces_377(&mut self) {
+        if self.fullscreen_interface_id_0 != -1 {
+            self.unload_interface_377(self.fullscreen_interface_id_0);
+            self.fullscreen_interface_id_0 = -1;
+            self.redraw_frame = true;
+        }
+        self.unload_interface_377(self.fullscreen_interface_id_1);
+        self.fullscreen_interface_id_1 = -1;
+    }
+
     /// Java 377 Client.closeInterfaces (4567-4596), for a local Close button.
     /// Unlike IF_CLOSE, only a side or chat layer resets Continue debounce.
     pub(super) fn close_interfaces_377(&mut self) {
@@ -296,6 +218,7 @@ impl Client {
             self.redraw_chat = true;
             self.resumed_pause_button = false;
         }
+        self.clear_fullscreen_interfaces_377();
         self.unload_interface_377(self.main_modal_id);
         self.main_modal_id = -1;
     }
@@ -303,8 +226,8 @@ impl Client {
     fn apply_operation_377(&mut self, operation: O<'_>) -> Option<R289Publication> {
         let mut p = R289Publication::default();
         match operation {
-            O::Rebuild(Rebuild377::Normal { zone_x, zone_z }) => {
-                self.apply_rebuild_zones(zone_x, zone_z);
+            O::Rebuild(rebuild) => {
+                self.apply_rebuild_377(rebuild);
                 R289Publication::ALL.publish(&mut self.gens);
                 return None;
             }
@@ -350,8 +273,9 @@ impl Client {
                         | Z::ObjectReveal { tile, .. }
                         | Z::LocAnim { tile, .. }
                         | Z::MapProjAnim { tile, .. }
-                        | Z::MapAnim { tile, .. } => tile,
-                        _ => unreachable!("preflight rejects other zone operations"),
+                        | Z::MapAnim { tile, .. }
+                        | Z::SoundArea { tile, .. }
+                        | Z::LocMerge { tile, .. } => tile,
                     };
                     let x = self.zone_update_x + tile.x;
                     let z = self.zone_update_z + tile.z;
@@ -524,7 +448,111 @@ impl Client {
                                 -1,
                             );
                         }
-                        _ => unreachable!("preflight rejects other zone operations"),
+                        Z::SoundArea {
+                            sound,
+                            radius,
+                            loops,
+                            ..
+                        } => {
+                            // Java Client.java:8779-8793, inclusive square radius.
+                            if self.wave_enabled
+                                && !self.config.lowmem
+                                && self.wave_count < 50
+                                && self.local_player.as_ref().is_some_and(|player| {
+                                    (x - radius..=x + radius).contains(&player.route_x[0])
+                                        && (z - radius..=z + radius).contains(&player.route_z[0])
+                                })
+                            {
+                                let slot = self.wave_count as usize;
+                                self.wave_ids[slot] = *sound;
+                                self.wave_loops[slot] = *loops;
+                                self.wave_delay[slot] = self.jagfx.delays[*sound as usize];
+                                self.wave_count += 1;
+                            }
+                        }
+                        Z::LocMerge {
+                            shape,
+                            angle,
+                            location,
+                            player_slot,
+                            start_cycle,
+                            end_cycle,
+                            min_x_offset,
+                            max_x_offset,
+                            min_z_offset,
+                            max_z_offset,
+                            ..
+                        } => {
+                            // Java Client.java:8606-8646: no model, no merge.
+                            let present = if *player_slot == self.self_slot {
+                                self.local_player.is_some()
+                            } else {
+                                self.players
+                                    .get(*player_slot as usize)
+                                    .is_some_and(Option::is_some)
+                            };
+                            if !present {
+                                continue;
+                            }
+                            let level = self.minusedlevel as usize;
+                            let loc = self.cache.loc(*location as usize);
+                            let Some(model) = loc.get_model(
+                                &self.cache,
+                                *shape,
+                                *angle,
+                                self.groundh[level][x as usize][z as usize],
+                                self.groundh[level][x as usize + 1][z as usize],
+                                self.groundh[level][x as usize + 1][z as usize + 1],
+                                self.groundh[level][x as usize][z as usize + 1],
+                                -1,
+                            ) else {
+                                continue;
+                            };
+                            let (width, length) = if *angle == 1 || *angle == 3 {
+                                (loc.length, loc.width)
+                            } else {
+                                (loc.width, loc.length)
+                            };
+                            self.loc_change_create(
+                                self.minusedlevel,
+                                x,
+                                z,
+                                LOC_SHAPE_TO_LAYER[*shape as usize],
+                                -1,
+                                0,
+                                0,
+                                start_cycle + 1,
+                                end_cycle + 1,
+                            );
+                            let offset_x = x * 128 + width * 64;
+                            let offset_z = z * 128 + length * 64;
+                            let offset_y = get_av_h(
+                                &self.groundh,
+                                &self.mapl,
+                                offset_x,
+                                offset_z,
+                                self.minusedlevel,
+                            );
+                            let player = if *player_slot == self.self_slot {
+                                self.local_player.as_mut()
+                            } else {
+                                self.players
+                                    .get_mut(*player_slot as usize)
+                                    .and_then(Option::as_deref_mut)
+                            }
+                            .expect("merge target was resolved before building its model");
+                            player.loc_start_cycle = self.loop_cycle.wrapping_add(*start_cycle);
+                            player.loc_stop_cycle = self.loop_cycle.wrapping_add(*end_cycle);
+                            player.loc_model = Some(Box::new(model.into()));
+                            player.loc_offset_x = offset_x;
+                            player.loc_offset_z = offset_z;
+                            player.loc_offset_y = offset_y;
+                            player.min_tile_x = x + min_x_offset;
+                            player.max_tile_x = x + max_x_offset;
+                            player.min_tile_z = z + min_z_offset;
+                            player.max_tile_z = z + max_z_offset;
+                            p.player = true;
+                        }
                     }
                 }
                 p.scene = true;
@@ -533,6 +561,7 @@ impl Client {
                 match operation {
                     I::OpenChat { component } => {
                         self.if_anim_reset(component);
+                        self.clear_fullscreen_interfaces_377();
                         self.observe_main_modal_close();
                         if self.side_modal_id != -1 {
                             self.unload_interface_377(self.side_modal_id);
@@ -553,6 +582,14 @@ impl Client {
                         let com = self.iface_mut(component as usize).unwrap();
                         com.x = x;
                         com.y = y;
+                    }
+                    I::SetModel { component, model } => {
+                        // Java Client.java:7293-7300.
+                        let com = self
+                            .iface_mut(component as usize)
+                            .expect("validated component");
+                        com.model1_type = 1;
+                        com.model1_id = model;
                     }
                     I::SetNpcHead { component, npc } => {
                         if let Some(com) = self.iface_mut(component as usize) {
@@ -614,6 +651,9 @@ impl Client {
                         com.model_yan = yan;
                         com.model_zoom = zoom;
                     }
+                    I::SetRotation { component, packed } => {
+                        self.iface_mut(component as usize).unwrap().model_rotation = packed;
+                    }
                     I::SetAnim {
                         component,
                         sequence,
@@ -637,6 +677,7 @@ impl Client {
                         self.unload_interface_377(self.side_modal_id);
                         self.unload_interface_377(self.chat_modal_id);
                         self.unload_interface_377(self.main_modal_id);
+                        self.clear_fullscreen_interfaces_377();
                         self.apply_if_close();
                     }
                     I::SetTab { tab, component } => {
@@ -666,6 +707,7 @@ impl Client {
                     }
                     I::OpenMain { component } => {
                         self.if_anim_reset(component);
+                        self.clear_fullscreen_interfaces_377();
                         self.observe_main_modal_open();
                         self.unload_interface_377(self.side_modal_id);
                         self.unload_interface_377(self.chat_modal_id);
@@ -685,6 +727,7 @@ impl Client {
                     I::OpenMainSide { main, side } => {
                         // Java Client.java:7741-7775 keeps unchanged layers.
                         self.observe_main_modal_open();
+                        self.clear_fullscreen_interfaces_377();
                         self.unload_interface_377(self.chat_modal_id);
                         if self.chat_modal_id != -1 || self.dialog_input_open {
                             self.redraw_chat = true;
@@ -728,7 +771,72 @@ impl Client {
                             self.redraw_chat = true;
                         }
                     }
-                    _ => unreachable!("opcode cohort admits only captured interface operations"),
+                    I::OpenSide { component } => {
+                        // Java Client.java:8010-8044.
+                        self.if_anim_reset(component);
+                        self.observe_main_modal_close();
+                        self.unload_interface_377(self.chat_modal_id);
+                        if self.chat_modal_id != -1
+                            || self.dialog_input_open
+                            || self.name_dialog_open_377()
+                        {
+                            self.redraw_chat = true;
+                        }
+                        self.chat_modal_id = -1;
+                        self.clear_fullscreen_interfaces_377();
+                        self.unload_interface_377(self.main_modal_id);
+                        self.main_modal_id = -1;
+                        if self.side_modal_id != component {
+                            self.unload_interface_377(self.side_modal_id);
+                        }
+                        self.side_modal_id = component;
+                        self.clear_name_dialog_mode_377();
+                        self.dialog_input_open = false;
+                        self.redraw_side = true;
+                        self.redraw_icons = true;
+                        self.resumed_pause_button = false;
+                    }
+                    I::SetTabActive { tab } => {
+                        self.active_icon = tab;
+                        self.redraw_side = true;
+                        self.redraw_icons = true;
+                    }
+                    I::OpenFull { overlay, main } => {
+                        // Java Client.java:8467-8498, var177=overlay, var178=main.
+                        self.if_anim_reset(main);
+                        if overlay != -1 {
+                            self.if_anim_reset(overlay);
+                        }
+                        self.observe_main_modal_close();
+                        self.unload_interface_377(self.main_modal_id);
+                        self.main_modal_id = -1;
+                        self.unload_interface_377(self.side_modal_id);
+                        self.side_modal_id = -1;
+                        self.unload_interface_377(self.chat_modal_id);
+                        self.chat_modal_id = -1;
+                        if self.fullscreen_interface_id_0 != main {
+                            self.unload_interface_377(self.fullscreen_interface_id_0);
+                            self.fullscreen_interface_id_0 = main;
+                        }
+                        // Preserve Java's comparison against main, not overlay.
+                        if self.fullscreen_interface_id_1 != main {
+                            self.unload_interface_377(self.fullscreen_interface_id_1);
+                            self.fullscreen_interface_id_1 = overlay;
+                        }
+                        self.welcome_interface_id = if self
+                            .ifaces
+                            .iter()
+                            .flatten()
+                            .any(|com| com.layer_id == main && com.client_code == 660)
+                        {
+                            main
+                        } else {
+                            -1
+                        };
+                        self.clear_name_dialog_mode_377();
+                        self.dialog_input_open = false;
+                        self.resumed_pause_button = false;
+                    }
                 }
                 p.iface = true;
             }
@@ -751,7 +859,7 @@ impl Client {
                 let inv = self.iface_mut(component as usize).unwrap();
                 let types = inv.link_obj_type.as_mut().unwrap();
                 let numbers = inv.link_obj_number.as_mut().unwrap();
-                for entry in entries {
+                for entry in &entries {
                     let slot = entry.slot as usize;
                     if slot < types.len() {
                         types[slot] = entry.entry.object_plus_one;
@@ -760,6 +868,13 @@ impl Client {
                 }
                 self.redraw_side = true;
                 self.observe_inventory_partial(component);
+                #[cfg(feature = "scenario-observe")]
+                self.observe_decoded_inventory_partial(
+                    component,
+                    entries
+                        .iter()
+                        .map(|entry| (entry.slot, entry.entry.object_plus_one, entry.entry.count)),
+                );
                 p.inv = true;
             }
             O::InventoryStopTransmit { component } => {
@@ -770,8 +885,13 @@ impl Client {
                     .as_mut()
                     .unwrap()
                     .fill(0);
+                #[cfg(feature = "scenario-observe")]
+                self.observe_decoded_inventory_stop(component);
                 p.inv = true;
             }
+            #[cfg(feature = "scenario-observe")]
+            O::Varp { id, value, form } => return Some(self.apply_varp_289(id, value, form)),
+            #[cfg(not(feature = "scenario-observe"))]
             O::Varp { id, value } => return Some(self.apply_varp_289(id, value)),
             O::VarpSync => return Some(self.apply_varp_sync_289()),
             O::UpdateStat {
@@ -822,6 +942,52 @@ impl Client {
                 self.apply_message_game_text_289(&text_377(bytes));
                 p.chat = self.chat_seq != before;
             }
+            O::LastLogin(info) => {
+                // Java Client.java:7626-7642 stores metadata, never opens a modal.
+                self.last_login_ip = info.last_address;
+                self.days_since_login = info.current_day - info.previous_login_day;
+                self.days_since_recovery_change = info.current_day - info.recovery_change_day;
+                self.last_login_message_count = info.unread_messages;
+                self.members_warning = info.members_days;
+                self.last_login_dns_display = None;
+                self.last_login_377 = Some(info);
+                p.iface = true;
+            }
+            O::Friend { name, world } => {
+                let before = self.chat_seq;
+                self.update_friend_377_289(name, world);
+                p.iface = true;
+                p.chat = self.chat_seq != before;
+            }
+            O::PrivateMessage {
+                from,
+                message_id,
+                staff_level,
+                packed_body,
+            } => {
+                // Java Client.java:7918-7959, staff 3 bypasses WordFilter.
+                let duplicate = self.private_message_ids.contains(&message_id);
+                let ignored = staff_level <= 1
+                    && self.ignore_userhash[..self.ignore_count as usize].contains(&from);
+                if !duplicate && !ignored && self.chat_disabled == 0 {
+                    self.private_message_ids[self.private_message_count as usize] = message_id;
+                    self.private_message_count = (self.private_message_count + 1) % 100;
+                    let text = WordPack::unpack_bytes(packed_body);
+                    let text = if staff_level == 3 {
+                        text
+                    } else {
+                        WordFilter::filter(&text)
+                    };
+                    let sender = JString::to_screen_name(&JString::to_raw_username(from));
+                    match staff_level {
+                        2 | 3 => self.add_chat(7, &text, &format!("@cr2@{sender}")),
+                        1 => self.add_chat(7, &text, &format!("@cr1@{sender}")),
+                        _ => self.add_chat(3, &text, &sender),
+                    }
+                    p.chat = true;
+                }
+            }
+            O::RebootTimer { ticks } => self.reboot_timer = ticks * 30,
             O::IgnoreList(names) => {
                 self.ignore_count = names.iter().len() as i32;
                 for (slot, hash) in self.ignore_userhash.iter_mut().zip(names.iter()) {
@@ -912,6 +1078,69 @@ impl Client {
                 self.try_move_path.clear();
                 p.map_flag = true;
             }
+            O::CameraMoveTo(target) => {
+                // Java Client.java:8349-8364. The existing logic-cycle camera
+                // pass (4701-4792) interpolates when acceleration is below 100.
+                self.cinema_cam = true;
+                self.cam_move_to_lx = target.x;
+                self.cam_move_to_lz = target.z;
+                self.cam_move_to_hei = target.height;
+                self.cam_move_to_rate = target.rate;
+                self.cam_move_to_rate2 = target.acceleration;
+                if target.acceleration >= 100 {
+                    self.cam_x = target.x * 128 + 64;
+                    self.cam_z = target.z * 128 + 64;
+                    self.cam_y = get_av_h(
+                        &self.groundh,
+                        &self.mapl,
+                        self.cam_x,
+                        self.cam_z,
+                        self.minusedlevel,
+                    ) - target.height;
+                }
+                p.camera = true;
+            }
+            O::CameraLookAt(target) => {
+                // Java Client.java:7538-7565: integer distance, angle truncation,
+                // 11-bit masking, then the pitch clamp, in that order.
+                self.cinema_cam = true;
+                self.cam_look_at_lx = target.x;
+                self.cam_look_at_lz = target.z;
+                self.cam_look_at_hei = target.height;
+                self.cam_look_at_rate = target.rate;
+                self.cam_look_at_rate2 = target.acceleration;
+                if target.acceleration >= 100 {
+                    let x = target.x * 128 + 64;
+                    let z = target.z * 128 + 64;
+                    let y = get_av_h(&self.groundh, &self.mapl, x, z, self.minusedlevel)
+                        - target.height;
+                    let dx = x - self.cam_x;
+                    let dy = y - self.cam_y;
+                    let dz = z - self.cam_z;
+                    let distance = f64::sqrt((dx * dx + dz * dz) as f64) as i32;
+                    self.cam_pitch = (((dy as f64).atan2(distance as f64) * 325.949) as i32
+                        & 0x7ff)
+                        .clamp(128, 383);
+                    self.cam_yaw = ((dx as f64).atan2(dz as f64) * -325.949) as i32 & 0x7ff;
+                }
+                p.camera = true;
+            }
+            O::CameraShake {
+                axis,
+                jitter,
+                amplitude,
+                rate,
+            } => {
+                // Java Client.java:7778-7791. Decode checks the five-slot axis
+                // before application; drawScene applies jitter to the eye only.
+                let axis = axis as usize;
+                self.cam_shake[axis] = true;
+                self.cam_shake_axis[axis] = jitter;
+                self.cam_shake_ran[axis] = amplitude;
+                self.cam_shake_amp[axis] = rate;
+                self.cam_shake_cycle[axis] = 0;
+                p.camera = true;
+            }
             O::CameraReset => {
                 self.cinema_cam = false;
                 self.cam_shake.fill(false);
@@ -945,9 +1174,152 @@ impl Client {
                 }
                 p.world = true;
             }
-            _ => unreachable!("operation outside captured 377 cohort"),
         }
         Some(p)
+    }
+
+    fn apply_rebuild_377(&mut self, rebuild: Rebuild377) {
+        let (zone_x, zone_z) = rebuild.zone_center();
+        match rebuild {
+            Rebuild377::Normal { .. } => {
+                // Java Client.java:8095 changes mode even on the same-center
+                // early return; no instance grid may leak into a normal build.
+                self.map_build_region_377 = None;
+                self.apply_rebuild_zones(zone_x, zone_z);
+            }
+            instance @ Rebuild377::Instance { .. } => {
+                // Client.java:8096-8124 stores the grid before the early return.
+                // Move the decoder's box: no second grid allocation or copy.
+                self.map_build_region_377 = Some(instance);
+                if !self.begin_rebuild_zones(zone_x, zone_z) {
+                    return;
+                }
+                let region = self.map_build_region_377.as_ref().unwrap();
+                self.map_build_index.clear();
+                // Java's bounded scratch is one entry per destination slot.
+                // Reuse its capacity across instance rebuilds.
+                self.map_build_index
+                    .reserve(region.template_slots().unwrap().len());
+                self.map_build_index.extend(region.unique_map_squares());
+                let count = self.map_build_index.len();
+                self.map_build_ground_data.clear();
+                self.map_build_ground_data.resize_with(count, || None);
+                self.map_build_location_data.clear();
+                self.map_build_location_data.resize_with(count, || None);
+                self.map_build_ground_file.clear();
+                self.map_build_ground_file.resize(count, -1);
+                self.map_build_location_file.clear();
+                self.map_build_location_file.resize(count, -1);
+
+                // Client.java:8182-8233: unique source squares, first appearance
+                // order, land request before locations, without tutorial skips.
+                if let Some(od) = &mut self.on_demand {
+                    for (index, &square) in self.map_build_index.iter().enumerate() {
+                        let x = square >> 8;
+                        let z = square & 0xff;
+                        let land = od.get_map_file(x, z, 0);
+                        self.map_build_ground_file[index] = land;
+                        if land != -1 {
+                            od.request(3, land);
+                        }
+                        let loc = od.get_map_file(x, z, 1);
+                        self.map_build_location_file[index] = loc;
+                        if loc != -1 {
+                            od.request(3, loc);
+                        }
+                    }
+                }
+                self.finish_rebuild_zones();
+            }
+        }
+    }
+
+    pub(super) fn load_region_ground_377(&mut self, build: &mut ClientBuild) {
+        // Java Client.java:3556-3620. Keep missing-slot clearing interleaved
+        // with loaded chunks: its left/bottom seams read preceding chunks.
+        let region = self.map_build_region_377.as_ref().unwrap();
+        let mut tiles = region.region_tiles().peekable();
+        for plane in 0..4 {
+            for x in 0..13 {
+                for z in 0..13 {
+                    let destination_x = x * 8;
+                    let destination_z = z * 8;
+                    let tile = tiles.next_if(|tile| {
+                        tile.plane == plane
+                            && tile.destination_tile_x - self.map_build_base_x == destination_x
+                            && tile.destination_tile_z - self.map_build_base_z == destination_z
+                    });
+                    let mut loaded = false;
+                    if let Some(tile) = tile {
+                        let square = ((tile.source_zone_x / 8) << 8) + tile.source_zone_z / 8;
+                        if let Some(index) =
+                            self.map_build_index.iter().position(|&id| id == square)
+                        {
+                            if let Some(data) = &self.map_build_ground_data[index] {
+                                build.load_ground_region(
+                                    &mut self.groundh,
+                                    &mut self.mapl,
+                                    &mut self.collision[plane],
+                                    data,
+                                    plane,
+                                    destination_x,
+                                    destination_z,
+                                    tile.source_level,
+                                    (tile.source_zone_x & 7) * 8,
+                                    (tile.source_zone_z & 7) * 8,
+                                    tile.rotation,
+                                );
+                                loaded = true;
+                            }
+                        }
+                    }
+                    if !loaded {
+                        ClientBuild::clear_ground_region(
+                            &mut self.groundh,
+                            plane,
+                            destination_x,
+                            destination_z,
+                        );
+                    }
+                }
+            }
+        }
+        let slots = region.template_slots().unwrap();
+        for x in 0..13 {
+            for z in 0..13 {
+                if slots[x * 13 + z] == -1 {
+                    build.fade_adjacent(&mut self.groundh, z as i32 * 8, x as i32 * 8, 8, 8);
+                }
+            }
+        }
+    }
+
+    pub(super) fn load_region_locations_377(&mut self, build: &mut ClientBuild) {
+        // Java Client.java:3571-3596 selects only the source chunk/plane.
+        let region = self.map_build_region_377.as_ref().unwrap();
+        for tile in region.region_tiles() {
+            let square = ((tile.source_zone_x / 8) << 8) + tile.source_zone_z / 8;
+            if let Some(index) = self.map_build_index.iter().position(|&id| id == square) {
+                if let Some(data) = &self.map_build_location_data[index] {
+                    build.load_locations_region(
+                        &self.cache,
+                        &mut self.world,
+                        &mut self.collision,
+                        &self.groundh,
+                        &self.mapl,
+                        data,
+                        tile.plane,
+                        tile.destination_tile_x - self.map_build_base_x,
+                        tile.destination_tile_z - self.map_build_base_z,
+                        tile.source_level,
+                        (tile.source_zone_x & 7) * 8,
+                        (tile.source_zone_z & 7) * 8,
+                        tile.rotation,
+                        self.loop_cycle,
+                    );
+                }
+            }
+        }
     }
 
     fn animate_location_377(&mut self, x: i32, z: i32, shape: i32, angle: i32, sequence: i32) {
@@ -964,49 +1336,11 @@ impl Client {
             heights[x_index][z_index + 1],
         );
         let layer = LOC_SHAPE_TO_LAYER[shape as usize];
-        let loop_cycle = self.loop_cycle;
         // The shared renderer materialises each existing scene slot after its
         // stamp changes. Record only decoded animation state, never legacy bytes.
         match layer {
             LocLayer::WALL => {
-                if let Some(wall) = self.world.get_wall_mut(self.minusedlevel, x, z) {
-                    if shape == crate::dash3d::LocShape::WALL_L {
-                        wall.wall_model2_377 = Some(crate::dash3d::wall::WallModel2State377 {
-                            sequence: Some(sequence),
-                            angle: (angle + 1) & 0x3,
-                            h_sw: sw,
-                            h_se: se,
-                            h_ne: ne,
-                            h_nw: nw,
-                            start_cycle: loop_cycle,
-                        });
-                    } else if wall.anim_seq == -1
-                        && wall.wall_model2_377.is_none()
-                        && (wall.typecode2 & 0x1f) == crate::dash3d::LocShape::WALL_L
-                    {
-                        // Before a non-2 packet replaces the first model,
-                        // retain the original static second model (Java
-                        // field1538), including placement-time heights.
-                        let info = wall.typecode2 & 0xff;
-                        wall.wall_model2_377 = Some(crate::dash3d::wall::WallModel2State377 {
-                            sequence: None,
-                            angle: (((info >> 6) + 1) & 0x3),
-                            h_sw: wall.h_sw,
-                            h_se: wall.h_se,
-                            h_ne: wall.h_ne,
-                            h_nw: wall.h_nw,
-                            start_cycle: 0,
-                        });
-                    }
-                    wall.anim_seq = sequence;
-                    wall.anim_shape = shape;
-                    wall.anim_angle = angle;
-                    wall.h_sw = sw;
-                    wall.h_se = se;
-                    wall.h_ne = ne;
-                    wall.h_nw = nw;
-                    self.world.bump_loc_stamp(self.minusedlevel, x, z, layer);
-                }
+                self.animate_wall(x, z, shape, angle, sequence, (sw, se, ne, nw));
             }
             LocLayer::WALL_DECOR => {
                 if let Some(decor) = self.world.get_decor_mut(self.minusedlevel, x, z) {
@@ -1046,6 +1380,57 @@ impl Client {
             }
             _ => unreachable!("validated location shape"),
         }
+    }
+    pub(super) fn animate_wall(
+        &mut self,
+        x: i32,
+        z: i32,
+        shape: i32,
+        angle: i32,
+        sequence: i32,
+        heights: (i32, i32, i32, i32),
+    ) {
+        let level = self.minusedlevel;
+        let loop_cycle = self.loop_cycle;
+        let (sw, se, ne, nw) = heights;
+        let Some(wall) = self.world.get_wall_mut(level, x, z) else {
+            return;
+        };
+
+        if shape == crate::dash3d::LocShape::WALL_L {
+            wall.wall_model2_state = Some(crate::dash3d::wall::WallModel2State {
+                sequence: Some(sequence),
+                angle: (angle + 1) & 0x3,
+                h_sw: sw,
+                h_se: se,
+                h_ne: ne,
+                h_nw: nw,
+                start_cycle: loop_cycle,
+            });
+        } else if wall.anim_seq == -1
+            && wall.wall_model2_state.is_none()
+            && (wall.typecode2 & 0x1f) == crate::dash3d::LocShape::WALL_L
+        {
+            // Preserve the original model2, including placement-time heights.
+            let info = wall.typecode2 & 0xff;
+            wall.wall_model2_state = Some(crate::dash3d::wall::WallModel2State {
+                sequence: None,
+                angle: (((info >> 6) + 1) & 0x3),
+                h_sw: wall.h_sw,
+                h_se: wall.h_se,
+                h_ne: wall.h_ne,
+                h_nw: wall.h_nw,
+                start_cycle: 0,
+            });
+        }
+        wall.anim_seq = sequence;
+        wall.anim_shape = shape;
+        wall.anim_angle = angle;
+        wall.h_sw = sw;
+        wall.h_se = se;
+        wall.h_ne = ne;
+        wall.h_nw = nw;
+        self.world.bump_loc_stamp(level, x, z, LocLayer::WALL);
     }
 
     fn apply_players_377(&mut self, mut info: PlayerInfo377<'_>) -> R289Publication {
@@ -1181,6 +1566,9 @@ impl Client {
     }
 
     fn move_actor_377(&mut self, npc: bool, id: usize, movement: &ActorMovement377) {
+        let local_player_teleport = !npc
+            && id == LOCAL_PLAYER_INDEX as usize
+            && matches!(movement, ActorMovement377::Teleport { plane: Some(_), .. });
         if let ActorMovement377::Teleport {
             plane: Some(plane), ..
         } = movement
@@ -1214,6 +1602,10 @@ impl Client {
             ActorMovement377::Offset { dx, dz, jump } => {
                 entity.teleport(cache, jump, local_x + dx, local_z + dz)
             }
+        }
+        if local_player_teleport {
+            self.local_player_teleport_watermark =
+                self.local_player_teleport_watermark.saturating_add(1);
         }
     }
 
@@ -1466,7 +1858,7 @@ fn apply_appearance_377(
     // The appearance cursor reads g1b; ObjType.team is decoded with g1.
     player.pk_icon_377 = appearance.head_icon as i8;
     player.prayer_icon_377 = appearance.skull_icon as i8;
-    player.team_377 = 0;
+    player.team = 0;
     for item in appearance.equipment.iter().flatten().copied() {
         let Some(item_id) = item
             .checked_sub(512)
@@ -1476,7 +1868,7 @@ fn apply_appearance_377(
         };
         if let Some(obj) = cache.objs.get(item_id) {
             if obj.team != 0 {
-                player.team_377 = obj.team as u8;
+                player.team = obj.team as u8;
             }
         }
     }
@@ -1591,7 +1983,7 @@ fn hit_377(
 mod tests {
     use super::*;
 
-    fn client_with_cache(cache: Cache) -> Client {
+    fn client_with_revision(cache: Cache, revision: ClientRevision) -> Client {
         let mut client = Client::from_shared_with_revision(
             ClientConfig {
                 host: "127.0.0.1".into(),
@@ -1603,15 +1995,349 @@ mod tests {
             Arc::new(cache),
             Arc::new(Vec::new()),
             Arc::new(Vec::new()),
-            ClientRevision::R377,
+            revision,
         );
         client.ingame = true;
         client.local_player = Some(ClientPlayer::default());
         client
     }
 
+    fn client_with_cache(cache: Cache) -> Client {
+        client_with_revision(cache, ClientRevision::R377)
+    }
+
     fn client() -> Client {
         client_with_cache(Cache::default())
+    }
+
+    #[test]
+    fn fullscreen_open_and_all_modal_replacements_preserve_java_layer_lifecycle() {
+        let mut client = client();
+        for id in 0..5 {
+            client.set_iface(id, IfType::default());
+        }
+        client.set_iface(
+            5,
+            IfType {
+                layer_id: 1,
+                client_code: 660,
+                ..Default::default()
+            },
+        );
+        for opcode in [29, 109, 159, 128, 246] {
+            client.main_modal_id = 2;
+            client.side_modal_id = 3;
+            client.chat_modal_id = 4;
+            client.dialog_input_open = true;
+            client.resumed_pause_button = true;
+            let generation = client.gens.iface;
+            client
+                .dispatch_packet_377(253, &mut Packet::new(vec![0, 0, 0, 129]))
+                .unwrap();
+            assert_eq!(
+                (
+                    client.fullscreen_interface_id_0,
+                    client.fullscreen_interface_id_1
+                ),
+                (1, 0)
+            );
+            assert_eq!(client.welcome_interface_id, 1);
+            assert_eq!(
+                (
+                    client.main_modal_id,
+                    client.side_modal_id,
+                    client.chat_modal_id
+                ),
+                (-1, -1, -1)
+            );
+            assert!(!client.dialog_input_open && !client.resumed_pause_button);
+            assert_eq!(client.gens.iface, generation + 1);
+            let bytes = match opcode {
+                29 => vec![],
+                109 => vec![0, 2],
+                128 => vec![0, 130, 131, 0],
+                _ => vec![130, 0],
+            };
+            client
+                .dispatch_packet_377(opcode, &mut Packet::new(bytes))
+                .unwrap();
+            assert_eq!(
+                (
+                    client.fullscreen_interface_id_0,
+                    client.fullscreen_interface_id_1
+                ),
+                (-1, -1)
+            );
+            assert!(client.redraw_frame);
+            match opcode {
+                109 => assert_eq!(client.chat_modal_id, 2),
+                159 | 128 => assert_eq!(client.main_modal_id, 2),
+                246 => assert_eq!(client.side_modal_id, 2),
+                _ => {}
+            }
+        }
+        client
+            .dispatch_packet_377(253, &mut Packet::new(vec![0, 0, 0, 129]))
+            .unwrap();
+        client.out.pos = 0;
+        client.close_interfaces_377();
+        assert_eq!(client.fullscreen_interface_id(), -1);
+        assert_eq!(client.out.data()[0], 110);
+    }
+
+    #[test]
+    fn login_metadata_does_not_open_a_modal_and_reboot_timer_uses_java_cycles() {
+        let mut client = client();
+        let bytes = vec![
+            2, 0, 131, 0, 0, 9, 0, 4, 232, 3, 0, 133, 3, 103, 0, 30, 4, 3, 2, 1, 132, 0, 127,
+        ];
+        client
+            .dispatch_packet_377(76, &mut Packet::new(bytes))
+            .unwrap();
+        let info = client.last_login_377.as_ref().unwrap();
+        assert_eq!(
+            (
+                info.days_since_password_change,
+                info.field371,
+                info.field504
+            ),
+            (2, 3, 4)
+        );
+        assert_eq!(
+            (
+                info.current_day,
+                info.previous_login_day,
+                info.recovery_change_day
+            ),
+            (1000, 999, 4)
+        );
+        assert_eq!(
+            (info.unread_messages, info.members_days, info.last_address),
+            (5, 30, 0x01020304)
+        );
+        assert_eq!(
+            (
+                client.last_login_ip,
+                client.days_since_login,
+                client.last_login_message_count
+            ),
+            (0x01020304, 1, 5)
+        );
+        assert_eq!(
+            (client.main_modal_id, client.fullscreen_interface_id()),
+            (-1, -1)
+        );
+        assert!(client.last_login_dns_display.is_none());
+        assert_eq!(client.out.pos, 0);
+        client
+            .dispatch_packet_377(190, &mut Packet::new(vec![10, 0]))
+            .unwrap();
+        assert_eq!(client.reboot_timer, 300);
+    }
+
+    #[test]
+    fn friend_and_private_message_packets_update_social_state_and_filter_duplicates() {
+        let mut client = client();
+        let alice = JString::to_userhash("alice") as i64;
+        for world in [0, 2] {
+            let mut bytes = alice.to_be_bytes().to_vec();
+            bytes.push(world);
+            client
+                .dispatch_packet_377(78, &mut Packet::new(bytes))
+                .unwrap();
+        }
+        assert_eq!(client.friend_count, 1);
+        assert_eq!(client.friend_node_id[0], 2);
+        assert_eq!(client.chat_text[0], "Alice has logged in.");
+        assert!(client.redraw_side);
+        let mut packed = Packet::new(vec![0; 100]);
+        WordPack::pack(&mut packed, "hello alice");
+        let body = packed.data()[..packed.pos].to_vec();
+        let send = |client: &mut Client, id: i32, staff: u8| {
+            let mut bytes = alice.to_be_bytes().to_vec();
+            bytes.extend(id.to_be_bytes());
+            bytes.push(staff);
+            bytes.extend(&body);
+            client
+                .dispatch_packet_377(135, &mut Packet::new(bytes))
+                .unwrap();
+        };
+        send(&mut client, 1, 0);
+        assert_eq!(client.chat_type[0], 3);
+        assert_eq!(client.chat_username[0], "Alice");
+        assert_eq!(client.chat_text[0].trim(), "Hello alice");
+        let generation = client.gens.chat;
+        send(&mut client, 1, 0);
+        assert_eq!(client.gens.chat, generation);
+        client.ignore_count = 1;
+        client.ignore_userhash[0] = alice;
+        send(&mut client, 2, 1);
+        assert_eq!(client.gens.chat, generation);
+        send(&mut client, 3, 3);
+        assert_eq!(client.chat_username[0], "@cr2@Alice");
+        assert_eq!(client.chat_type[0], 7);
+        client.chat_disabled = 1;
+        send(&mut client, 4, 2);
+        assert_eq!(client.private_message_count, 2);
+    }
+
+    #[test]
+    fn active_tab_and_model_apply_to_the_component() {
+        let mut client = client();
+        client.set_iface(1, IfType::default());
+        client.on_demand = Some(stopped_ondemand());
+        let mut packet = Packet::new(vec![128, 0, 129, 0]);
+        client.dispatch_packet_377(216, &mut packet).unwrap();
+        let com = client.if_(1).unwrap();
+        assert_eq!((com.model1_type, com.model1_id), (1, 0));
+        client.redraw_side = false;
+        client.redraw_icons = false;
+        client
+            .dispatch_packet_377(252, &mut Packet::new(vec![253]))
+            .unwrap();
+        assert_eq!(client.active_icon, 3);
+        assert!(client.redraw_side && client.redraw_icons);
+    }
+
+    #[test]
+    fn area_sound_respects_radius_mute_lowmem_and_capacity() {
+        let mut client = client();
+        client.zone_update_x = 8;
+        client.zone_update_z = 16;
+        client.local_player = Some(ClientPlayer::at(10, 19));
+        Arc::make_mut(&mut client.jagfx.delays)[0] = 7;
+        for (muted, lowmem, x, count, expected) in [
+            (false, false, 11, 0, 1),
+            (false, false, 12, 0, 0),
+            (true, false, 10, 0, 0),
+            (false, true, 10, 0, 0),
+            (false, false, 10, 50, 50),
+        ] {
+            client.wave_enabled = !muted;
+            client.config.lowmem = lowmem;
+            client.wave_count = count;
+            client.local_player.as_mut().unwrap().route_x[0] = x;
+            client
+                .dispatch_packet_377(41, &mut Packet::new(vec![0x23, 0, 0, 0x12]))
+                .unwrap();
+            assert_eq!(client.wave_count, expected);
+            if expected == 1 {
+                assert_eq!(
+                    (
+                        client.wave_ids[0],
+                        client.wave_loops[0],
+                        client.wave_delay[0]
+                    ),
+                    (0, 2, 7)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn loc_merge_attaches_to_target_and_schedules_java_start_and_stop_cycles() {
+        crate::dash3d::Model::unpack(4094, Some(&[0; 18]));
+        let mut cache = Cache::default();
+        cache.locs.push(crate::config::LocType {
+            id: 0,
+            model: Some(vec![4094]),
+            width: 2,
+            length: 3,
+            ..Default::default()
+        });
+        let mut client = client_with_cache(cache);
+        client.self_slot = 5;
+        client.players[6] = Some(Box::new(ClientPlayer::at(10, 19)));
+        client.zone_update_x = 8;
+        client.zone_update_z = 16;
+        client.loop_cycle = 50;
+        for slot in [5, 6] {
+            let bytes = vec![0, 0, 41, 253, 163, 127, 0, 136, slot, 0, 2, 126, 0, 2];
+            let generation = client.gens.player;
+            client
+                .dispatch_packet_377(203, &mut Packet::new(bytes))
+                .unwrap();
+            let player = if slot == 5 {
+                client.local_player.as_ref().unwrap()
+            } else {
+                client.players[6].as_ref().unwrap()
+            };
+            assert!(player.loc_model.is_some());
+            assert_eq!((player.loc_start_cycle, player.loc_stop_cycle), (52, 58));
+            assert_eq!((player.loc_offset_x, player.loc_offset_z), (1472, 2560));
+            assert_eq!(
+                (
+                    player.min_tile_x,
+                    player.max_tile_x,
+                    player.min_tile_z,
+                    player.max_tile_z
+                ),
+                (9, 13, 17, 21)
+            );
+            assert_eq!(client.gens.player, generation + 1);
+            let change = client.loc_changes.head().unwrap();
+            assert_eq!((change.start_time, change.end_time), (3, 9));
+        }
+        client.zone_update_x = 104;
+        client
+            .dispatch_packet_377(
+                203,
+                &mut Packet::new(vec![0, 0, 41, 253, 163, 127, 0, 136, 5, 0, 2, 126, 0, 2]),
+            )
+            .unwrap();
+        assert_eq!(client.local_player.as_ref().unwrap().loc_start_cycle, 52);
+    }
+
+    #[test]
+    fn local_player_teleport_watermark_tracks_only_local_teleport_events() {
+        let mut client = client();
+        let local = LOCAL_PLAYER_INDEX as usize;
+
+        client.move_actor_377(
+            false,
+            local,
+            &ActorMovement377::Step {
+                first_direction: 0,
+                second_direction: None,
+            },
+        );
+        assert_eq!(client.local_player_teleport_watermark, 0);
+
+        client.move_actor_377(
+            false,
+            local,
+            &ActorMovement377::Offset {
+                dx: 1,
+                dz: 0,
+                jump: true,
+            },
+        );
+        assert_eq!(client.local_player_teleport_watermark, 0);
+
+        client.move_actor_377(
+            false,
+            local,
+            &ActorMovement377::Teleport {
+                plane: Some(0),
+                x: 1,
+                z: 0,
+                jump: true,
+            },
+        );
+        assert_eq!(client.local_player_teleport_watermark, 1);
+
+        client.players[0] = Some(Box::new(ClientPlayer::default()));
+        client.move_actor_377(
+            false,
+            0,
+            &ActorMovement377::Teleport {
+                plane: Some(1),
+                x: 2,
+                z: 0,
+                jump: true,
+            },
+        );
+        assert_eq!(client.local_player_teleport_watermark, 1);
     }
 
     #[test]
@@ -1657,7 +2383,7 @@ mod tests {
         };
         let mut player = ClientPlayer {
             headicons: u8::MAX,
-            team_377: 77,
+            team: 77,
             ..ClientPlayer::default()
         };
 
@@ -1666,7 +2392,7 @@ mod tests {
         assert_eq!(player.headicons, 0);
         assert_eq!(player.pk_icon_377, -1);
         assert_eq!(player.prayer_icon_377, 8);
-        assert_eq!(player.team_377, 9);
+        assert_eq!(player.team, 9);
         assert_eq!(&player.appearance[..4], &[512, 513, 514, 65_535]);
     }
 
@@ -1704,7 +2430,7 @@ mod tests {
         apply_appearance_377(&mut player, &appearance, &cache);
         assert_eq!(player.pk_icon_377, -128);
         assert_eq!(player.prayer_icon_377, 127);
-        assert_eq!(player.team_377, 255);
+        assert_eq!(player.team, 255);
     }
 
     #[test]
@@ -1717,11 +2443,11 @@ mod tests {
         assert_eq!(client.chat_public_mode, 7);
         assert!(client.ingame);
         assert_eq!(short.pos, 0);
-        let mut valid_but_outside_cohort = Packet::new(vec![]);
+        let mut unknown = Packet::new(vec![]);
         assert!(client
-            .dispatch_packet_377(60, &mut valid_but_outside_cohort)
+            .dispatch_packet_377(60, &mut unknown)
             .unwrap_err()
-            .contains("outside captured"));
+            .contains("UnknownOpcode"));
     }
 
     #[test]
@@ -2341,13 +3067,13 @@ mod tests {
     }
 
     #[test]
-    fn enclosed_firemaking_batch_rejects_late_invalid_and_unsupported_children() {
+    fn enclosed_firemaking_batch_rejects_late_invalid_and_unknown_children() {
         let mut cache = Cache::default();
         cache.objs.push(Default::default());
         let mut client = client_with_cache(cache);
         for suffix in [
             vec![107, 0, 1, 221, 0, 129], // invalid second object
-            vec![41, 35, 0, 0, 0x11],     // valid sound resource, outside accepted apply cohort
+            vec![60],                     // unknown enclosed opcode
         ] {
             let mut batch = vec![8, 144, 107, 0, 0, 221, 0, 129];
             batch.extend(suffix);
@@ -2574,13 +3300,13 @@ mod tests {
             client.doAction(0);
             assert_eq!(client.resumed_pause_button, side == -1 && chat == -1);
         }
-        // The existing 289 local-close path always clears the debounce.
+        // Java 289 also retains the debounce when no side/chat modal closes.
         let mut client = client();
         client.revision = crate::client::ClientRevision::R289;
         client.resumed_pause_button = true;
         client.menu_action[0] = crate::client::MiniMenuAction::CLOSE_BUTTON;
         client.doAction(0);
-        assert!(!client.resumed_pause_button);
+        assert!(client.resumed_pause_button);
     }
 
     #[test]
@@ -2711,8 +3437,7 @@ mod tests {
         assert!(client.redraw_side);
     }
 
-    #[test]
-    fn quest_jingle_validates_then_obeys_java_lowmem_and_mute_guards() {
+    fn stopped_ondemand() -> OnDemand {
         use std::io::Write;
         // A whole-compressed versionlist keeps the actual OnDemand reference
         // validator in the packet path without a cache or network dependency.
@@ -2755,8 +3480,13 @@ mod tests {
         )
         .unwrap();
         od.stop(); // Retain tables and the client queue, without a worker.
+        od
+    }
+
+    #[test]
+    fn quest_jingle_validates_then_obeys_java_lowmem_and_mute_guards() {
         let mut client = client();
-        client.on_demand = Some(od);
+        client.on_demand = Some(stopped_ondemand());
         client.midi_song = 7;
         client.next_midi_song = 8;
         client.next_music_delay = 9;
@@ -3240,8 +3970,8 @@ mod tests {
         let wall = client.world.get_wall(0, 12, 19).unwrap();
         assert_eq!(wall.anim_seq, 1);
         assert_eq!(
-            wall.wall_model2_377,
-            Some(crate::dash3d::wall::WallModel2State377 {
+            wall.wall_model2_state,
+            Some(crate::dash3d::wall::WallModel2State {
                 sequence: None,
                 angle: 1,
                 h_sw: 10,
@@ -3265,11 +3995,11 @@ mod tests {
             .world
             .get_wall(0, 12, 19)
             .unwrap()
-            .wall_model2_377
+            .wall_model2_state
             .expect("shape-2 packet records field1538");
         assert_eq!(
             previous,
-            crate::dash3d::wall::WallModel2State377 {
+            crate::dash3d::wall::WallModel2State {
                 sequence: Some(1),
                 angle: 0,
                 h_sw: 100,
@@ -3291,11 +4021,12 @@ mod tests {
 
         let wall = client.world.get_wall(0, 12, 19).unwrap();
         assert_eq!((wall.anim_seq, wall.anim_shape, wall.anim_angle), (2, 0, 1));
-        assert_eq!(wall.wall_model2_377, Some(previous));
+        assert_eq!(wall.wall_model2_state, Some(previous));
 
         let mut renderer = crate::render::RenderWorld::new();
         match renderer
             .wall_model2(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+            .expect("the render budget admits the fixture")
             .expect("cold resolution reconstructs prior field1538")
         {
             crate::dash3d::SceneModel::LocAnim(anim) => {
@@ -3314,6 +4045,198 @@ mod tests {
             }
             _ => panic!("the retained second wall model must remain animated"),
         }
+    }
+
+    fn legacy_wall_animation_client(revision: ClientRevision) -> Client {
+        let mut cache = Cache::default();
+        cache.seqs.resize_with(8, Default::default);
+        let mut client = client_with_revision(cache, revision);
+        client.zone_update_x = 12;
+        client.zone_update_z = 19;
+        client.loop_cycle = 100;
+        client.groundh[0][12][19] = 100;
+        client.groundh[0][13][19] = 200;
+        client.groundh[0][13][20] = 300;
+        client.groundh[0][12][20] = 400;
+        client.world.set_wall(
+            0,
+            12,
+            19,
+            0,
+            1,
+            2,
+            100 << 14,
+            crate::dash3d::LocShape::WALL_L,
+            10,
+            20,
+            30,
+            40,
+        );
+        client
+    }
+
+    fn dispatch_legacy_wall_loc_anim(
+        client: &mut Client,
+        revision: ClientRevision,
+        shape: i32,
+        angle: i32,
+        sequence: i32,
+    ) {
+        let info = ((shape << 2) | angle) as u8;
+        let mut packet = Packet::new(vec![0, info, (sequence >> 8) as u8, sequence as u8]);
+        match revision {
+            ClientRevision::R274 => {
+                client.dispatch_packet(ServerProt::LOC_ANIM, &mut packet);
+            }
+            ClientRevision::R289 => {
+                let _ = client.dispatch_packet_289(ServerProt289::ZONE_LOC_ANIM, &mut packet);
+            }
+            ClientRevision::R377 => unreachable!("this helper exercises legacy revisions"),
+        }
+        assert_eq!(packet.pos, 4);
+    }
+
+    fn assert_wall_anim(
+        model: Option<&crate::dash3d::SceneModel>,
+        sequence: usize,
+        shape: i32,
+        angle: i32,
+        heights: (i32, i32, i32, i32),
+        cycle: i32,
+    ) {
+        match model {
+            Some(crate::dash3d::SceneModel::LocAnim(anim)) => {
+                assert_eq!(anim.anim, Some(sequence));
+                assert_eq!((anim.shape, anim.angle), (shape, angle));
+                assert_eq!(
+                    (
+                        anim.height_sw,
+                        anim.height_se,
+                        anim.height_ne,
+                        anim.height_nw,
+                    ),
+                    heights
+                );
+                assert_eq!(anim.anim_cycle, cycle);
+            }
+            _ => panic!("wall model must resolve to ClientLocAnim"),
+        }
+    }
+
+    fn assert_legacy_wall_animation(revision: ClientRevision) {
+        let mut client = legacy_wall_animation_client(revision);
+        let static_model2 = std::sync::Arc::new(crate::dash3d::model::RenderModel::default());
+        let mut renderer = crate::render::RenderWorld::new();
+        renderer
+            .set_wall_model(
+                &client.world,
+                0,
+                12,
+                19,
+                None,
+                Some(crate::dash3d::SceneModel::Shared(std::sync::Arc::clone(
+                    &static_model2,
+                ))),
+            )
+            .expect("wall model fits the render budget");
+
+        dispatch_legacy_wall_loc_anim(
+            &mut client,
+            revision,
+            crate::dash3d::LocShape::WALL_STRAIGHT,
+            1,
+            4,
+        );
+        assert_wall_anim(
+            renderer
+                .wall_model1(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+                .expect("wall model resolves within the render budget"),
+            4,
+            crate::dash3d::LocShape::WALL_STRAIGHT,
+            1,
+            (100, 200, 300, 400),
+            100,
+        );
+        assert!(
+            matches!(
+                renderer
+                .wall_model2(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+                .expect("wall model resolves within the render budget"),
+                Some(crate::dash3d::SceneModel::Shared(model))
+                    if std::sync::Arc::ptr_eq(model, &static_model2)
+            ),
+            "a non-2 LOC_ANIM must replace only model1"
+        );
+
+        client.loop_cycle = 104;
+        client.groundh[0][12][19] = 500;
+        client.groundh[0][13][19] = 600;
+        client.groundh[0][13][20] = 700;
+        client.groundh[0][12][20] = 800;
+        dispatch_legacy_wall_loc_anim(&mut client, revision, crate::dash3d::LocShape::WALL_L, 3, 5);
+        assert_wall_anim(
+            renderer
+                .wall_model1(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+                .expect("wall model resolves within the render budget"),
+            5,
+            2,
+            7,
+            (500, 600, 700, 800),
+            104,
+        );
+        assert_wall_anim(
+            renderer
+                .wall_model2(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+                .expect("wall model resolves within the render budget"),
+            5,
+            2,
+            0,
+            (500, 600, 700, 800),
+            104,
+        );
+
+        client.loop_cycle = 108;
+        client.groundh[0][12][19] = 900;
+        client.groundh[0][13][19] = 1000;
+        client.groundh[0][13][20] = 1100;
+        client.groundh[0][12][20] = 1200;
+        dispatch_legacy_wall_loc_anim(
+            &mut client,
+            revision,
+            crate::dash3d::LocShape::WALL_STRAIGHT,
+            2,
+            6,
+        );
+        assert_wall_anim(
+            renderer
+                .wall_model1(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+                .expect("wall model resolves within the render budget"),
+            6,
+            crate::dash3d::LocShape::WALL_STRAIGHT,
+            2,
+            (900, 1000, 1100, 1200),
+            108,
+        );
+        assert_wall_anim(
+            renderer
+                .wall_model2(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+                .expect("wall model resolves within the render budget"),
+            5,
+            2,
+            0,
+            (500, 600, 700, 800),
+            104,
+        );
+    }
+
+    #[test]
+    fn r274_loc_anim_replaces_only_the_first_wall_model() {
+        assert_legacy_wall_animation(ClientRevision::R274);
+    }
+
+    #[test]
+    fn r289_loc_anim_replaces_only_the_first_wall_model() {
+        assert_legacy_wall_animation(ClientRevision::R289);
     }
 
     #[test]

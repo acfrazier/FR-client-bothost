@@ -12,11 +12,16 @@ audio = ["dep:rustysynth", "dep:cpal"]
 render-diagnostics = []
 # Production scene-boundary controls for render regression tests only.
 render-test-hooks = []
+# Allocation instrumentation for the dedicated drawing-memory test target only.
+draw-memory-profile = ["render-test-hooks"]
+draw-memory-case = []
 # Failure injection for independent-process snapshot publication tests only.
 # Product frontends never enable this feature.
 snapshot-test-hooks = []
 # Host transport regressions only; never enabled by product frontends.
 test-support = []
+# Bounded test-only observations of selected decoded domains.
+scenario-observe = []
 
 [dependencies]
 bzip2 = "0.6.1"

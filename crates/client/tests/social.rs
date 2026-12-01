@@ -1,20 +1,17 @@
 // Public chat is WordPacked on send and the own echo is sentence-cased
-// and filtered (Task 3). The /tmp cache has no packs, so `Client::new`
-// falls back to `Cache::default()` and never touches the network (the
-// /crc fetch on 127.0.0.1 is refused instantly).
-use client::client::{Client, ClientConfig, ClientNpc, ClientPlayer};
+// and filtered (Task 3). Each client uses a private empty cache and closed
+// loopback origin, so local cache data cannot change chat tests.
+#[path = "common/isolation.rs"]
+mod isolation;
+
+use client::client::{ClientNpc, ClientPlayer};
 use client::io::{ClientProt, Packet, ServerProt};
 use client::util::JString;
 use client::wordfilter::WordPack;
+use isolation::IsolatedClient;
 
-fn client() -> Client {
-    Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: "/tmp".into(),
-        members: true,
-        lowmem: false,
-    })
+fn client() -> IsolatedClient {
+    IsolatedClient::new(client::client::ClientRevision::R274, None)
 }
 
 #[test]
@@ -379,6 +376,56 @@ fn client_component_update_range_writes_world_text() {
     c.set_iface(2, com);
     c.client_component(2);
     assert_eq!(c.if_(2).unwrap().text, "@gre@World-1");
+}
+
+#[test]
+fn report_abuse_name_input_matches_java() {
+    let mut c = client();
+    let mut player = ClientPlayer::at(1, 1);
+    player.name = Some("Bob".into());
+    c.local_player = Some(player);
+
+    // J274 reportAbuseComId starts at -1, so another modal does not capture chat.
+    c.main_modal_id = 0;
+    c.shell.apply_key(true, 0, b'x' as i32);
+    c.handle_chat_input();
+    assert_eq!(c.chat_input, "x");
+    c.chat_input.clear();
+    c.out.pos = 0;
+
+    c.main_modal_id = 2;
+    c.report_abuse_com_id = 2;
+    c.set_iface(
+        2,
+        client::config::IfType {
+            id: 2,
+            client_code: 600,
+            ..Default::default()
+        },
+    );
+    for key in b"Ab1 Z!" {
+        c.shell.apply_key(true, 0, *key as i32);
+    }
+    c.shell.apply_key(true, 0, 8);
+    c.shell.apply_key(true, 0, 13);
+    for _ in 0..10 {
+        c.shell.apply_key(true, 0, b'x' as i32);
+    }
+    c.handle_chat_input();
+    let expected = format!("Ab1 {}", "x".repeat(8));
+    assert_eq!(c.report_abuse_input, expected);
+    assert_eq!(c.main_modal_id, 2, "Enter does not submit the report name");
+    assert_eq!(c.out.pos, 0, "typing the report name sends no packet");
+
+    c.client_component(2);
+    assert_eq!(
+        c.if_(2).unwrap().text,
+        format!("{}|", c.report_abuse_input),
+        "the report field blinks a cursor for loopCycle % 20 < 10"
+    );
+    c.loop_cycle = 10;
+    c.client_component(2);
+    assert_eq!(c.if_(2).unwrap().text, format!("{} ", c.report_abuse_input));
 }
 
 #[test]

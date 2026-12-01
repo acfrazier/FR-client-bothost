@@ -1,26 +1,30 @@
 // Config types unpacked from the engine's `config` JAG archive (1:1 of the
 // client-ts `config/` decode loops). Skipped when the engine pack is absent.
+#[path = "common/isolation.rs"]
+mod isolation;
+
 use std::sync::Arc;
 
-use client::client::{Client, ClientConfig};
+use client::client::{ClientConfig, ClientRevision};
 use client::config::if_type::IfType;
 use client::config::{Cache, ObjType};
 use client::io::JagFile;
 
 fn engine_config_jag() -> Option<JagFile> {
-    let path = client::engine_dir().display().to_string();
-    let bytes = std::fs::read(format!("{path}/data/pack/client/config")).ok()?;
+    let path = client::engine_dir().join("data/pack/client/config");
+    if !path.is_file() {
+        eprintln!("SKIP config-pack tests: local engine config JAG is missing");
+        return None;
+    }
+    let bytes = std::fs::read(path).expect("present engine config JAG must be readable");
     Some(JagFile::new(bytes))
 }
 
 #[test]
 fn unpack_obj_from_engine_config_jag() {
-    let path = client::engine_dir().display().to_string();
-    let bytes = match std::fs::read(format!("{path}/data/pack/client/config")) {
-        Ok(b) => b,
-        Err(_) => return,
+    let Some(jag) = engine_config_jag() else {
+        return;
     };
-    let jag = JagFile::new(bytes);
     let objs = ObjType::unpack(&jag);
     assert!(objs.len() > 1);
     assert!(objs.iter().any(|o| o.name.eq_ignore_ascii_case("bones")));
@@ -62,15 +66,10 @@ fn cache_obj_by_id_matches_unpacked_table() {
 
 #[test]
 fn client_owns_an_empty_cache_until_unpacked() {
-    // Private scratch dir: `/tmp` is the live cache that `run`'s `maininit`
-    // fetch loop persists jags into, so it is not reliably empty.
-    let dir = std::env::temp_dir().join("274-empty-cache");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut c = Client::new(ClientConfig {
+    let mut c = isolation::IsolatedClient::with_default_config(ClientConfig {
         host: "127.0.0.1".into(),
         port: 43594,
-        cache_dir: dir.to_str().unwrap().into(),
+        cache_dir: String::new(),
         members: true,
         lowmem: false,
     });
@@ -92,15 +91,22 @@ fn client_new_unpacks_config_from_cache_dir() {
     let path = client::engine_dir().display().to_string();
     let cache_dir = format!("{path}/data/pack/client");
     if !std::path::Path::new(&format!("{cache_dir}/config")).is_file() {
+        eprintln!(
+            "SKIP client_new_unpacks_config_from_cache_dir: local engine config JAG is missing"
+        );
         return;
     }
-    let c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir,
-        members: true,
-        lowmem: false,
-    });
+    let c = isolation::IsolatedClient::with_config_preserving_cache(
+        ClientConfig {
+            host: "127.0.0.1".into(),
+            port: 43594,
+            cache_dir,
+            members: true,
+            lowmem: false,
+        },
+        ClientRevision::R274,
+        None,
+    );
     assert!(!c.error_loading);
     assert!(c
         .cache
@@ -115,13 +121,17 @@ fn missing_config_jag_sets_error_loading() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("title"), b"not-a-jag").unwrap();
-    let c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: dir.to_string_lossy().into(),
-        members: true,
-        lowmem: false,
-    });
+    let c = isolation::IsolatedClient::with_config_preserving_cache(
+        ClientConfig {
+            host: "127.0.0.1".into(),
+            port: 43594,
+            cache_dir: dir.to_string_lossy().into(),
+            members: true,
+            lowmem: false,
+        },
+        ClientRevision::R274,
+        None,
+    );
     let _ = std::fs::remove_dir_all(&dir);
     assert!(c.error_loading);
     assert!(c.cache.objs.is_empty());
@@ -129,8 +139,12 @@ fn missing_config_jag_sets_error_loading() {
 }
 
 fn engine_interface_jag() -> Option<JagFile> {
-    let path = client::engine_dir().display().to_string();
-    let bytes = std::fs::read(format!("{path}/data/pack/client/interface")).ok()?;
+    let path = client::engine_dir().join("data/pack/client/interface");
+    if !path.is_file() {
+        eprintln!("SKIP interface-pack tests: local engine interface JAG is missing");
+        return None;
+    }
+    let bytes = std::fs::read(path).expect("present engine interface JAG must be readable");
     Some(JagFile::new(bytes))
 }
 
@@ -184,9 +198,11 @@ fn get_sprite_resolves_engine_pack_obj() {
         return;
     };
     let mut cache = Cache::unpack(&jag);
-    if cache.objs.len() < 4 {
-        return;
-    }
+    assert!(
+        cache.objs.len() >= 4,
+        "present engine config JAG must contain at least four objects for sprite resolution, got {}",
+        cache.objs.len()
+    );
     use client::dash3d::Model;
     use client::graphics::{Pix3D, Pix3DDraw};
 

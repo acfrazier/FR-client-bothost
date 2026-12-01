@@ -1,3 +1,6 @@
+#[path = "common/isolation.rs"]
+mod isolation;
+
 use client::client::{Client, ClientConfig, ClientPlayer};
 use client::config::{Cache, IfType, IfTypeMut};
 use client::io::{ClientRevision, Packet, ServerProt, ServerProt289};
@@ -115,11 +118,11 @@ fn inbound_opcodes(revision: ClientRevision) -> InboundOpcodes {
     }
 }
 
-fn client(revision: ClientRevision) -> Client {
+fn client(revision: ClientRevision) -> isolation::IsolatedClient {
     let config = ClientConfig {
         host: "127.0.0.1".into(),
         port: 43594,
-        cache_dir: "/tmp".into(),
+        cache_dir: String::new(),
         members: true,
         lowmem: false,
     };
@@ -127,15 +130,16 @@ fn client(revision: ClientRevision) -> Client {
         let mut cache = Cache::default();
         cache.objs.push(Default::default());
         cache.varps.resize_with(4, Default::default);
-        Client::from_shared_with_revision(
+        isolation::IsolatedClient::with_shared(
             config,
             Arc::new(cache),
             Arc::new(Vec::new()),
             Vec::new(),
             revision,
+            None,
         )
     } else {
-        Client::new_with_revision(config, revision)
+        isolation::IsolatedClient::with_revision(config, revision)
     };
     c.ingame = true;
     c.ptype = -1;
@@ -296,4 +300,169 @@ fn warmed_inbound_decode_and_apply_allocation_gates_cover_each_revision() {
         );
         eprintln!("{revision:?} inbound allocation baseline: {counts:?}");
     }
+}
+
+#[test]
+fn warmed_legacy_welcome_components_allocate_nothing() {
+    for revision in [ClientRevision::R274, ClientRevision::R289] {
+        welcome_draw_allocations(revision);
+    }
+}
+
+fn welcome_draw_allocations(revision: ClientRevision) {
+    let mut c = client(revision);
+    let codes = [613, 650, 651, 652, 653, 654, 655];
+    for code in codes {
+        c.set_iface(
+            code as usize,
+            IfType {
+                id: code,
+                client_code: code,
+                ..Default::default()
+            },
+        );
+    }
+    c.staffmodlevel = 1;
+    let draw = |c: &mut Client, pass: usize| {
+        let (login_days, recovery_days, messages, warning, mute) = [
+            (0, 0, 0, 0, true),
+            (1, 1, 1, 0, false),
+            (27, 27, 12345, 0, true),
+            (0, 200, 0, 0, false),
+            (1, 201, 1, 1, false),
+        ][pass % 5];
+        c.last_login_ip = 0xff020304u32 as i32;
+        c.days_since_login = login_days;
+        c.days_since_recovery_change = recovery_days;
+        c.last_login_message_count = messages;
+        c.members_warning = warning;
+        c.report_abuse_mute_option = mute;
+        for code in codes {
+            c.client_component(code);
+        }
+    };
+    for dns in [Some("a-long-hostname-for-the-login.example".into()), None] {
+        c.last_login_dns_display = dns;
+        for pass in 0..5 {
+            draw(&mut c, pass);
+        }
+        let count = allocations(|| {
+            for pass in 0..1000 {
+                draw(&mut c, pass);
+            }
+        });
+        assert_eq!(
+            count, 0,
+            "{revision:?} warmed welcome draws must reuse text"
+        );
+        assert_eq!(c.if_(651).unwrap().text, "1 unread message");
+    }
+}
+
+#[test]
+fn warmed_report_name_draws_allocate_nothing() {
+    for revision in [
+        ClientRevision::R274,
+        ClientRevision::R289,
+        ClientRevision::R377,
+    ] {
+        let mut c = client(revision);
+        c.set_iface(
+            600,
+            IfType {
+                id: 600,
+                client_code: 600,
+                ..Default::default()
+            },
+        );
+        c.report_abuse_input = "abcdefghijkl".into();
+        c.client_component(600);
+        let count = allocations(|| {
+            for cycle in 0..1000 {
+                c.loop_cycle = cycle;
+                c.client_component(600);
+            }
+        });
+        assert_eq!(count, 0, "{revision:?} warmed report draws must reuse text");
+        assert_eq!(c.if_(600).unwrap().text, "abcdefghijkl ");
+        c.loop_cycle = 0;
+        c.client_component(600);
+        assert_eq!(c.if_(600).unwrap().text, "abcdefghijkl|");
+    }
+}
+
+#[test]
+fn warmed_interface_animation_and_rotation_allocate_nothing() {
+    use client::config::if_type::ComponentType;
+    use client::config::SeqType;
+    use client::render::Renderer;
+
+    for revision in [
+        ClientRevision::R274,
+        ClientRevision::R289,
+        ClientRevision::R377,
+    ] {
+        let cache = Cache {
+            seqs: vec![SeqType {
+                num_frames: 2,
+                frames: Some(vec![0, 0]),
+                iframes: Some(vec![-1, -1]),
+                delay: Some(vec![1, 2]),
+                loops: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut c = isolation::IsolatedClient::with_shared(
+            ClientConfig {
+                host: String::new(),
+                port: 0,
+                cache_dir: String::new(),
+                members: true,
+                lowmem: false,
+            },
+            Arc::new(cache),
+            Arc::new(Vec::new()),
+            Vec::new(),
+            revision,
+            None,
+        );
+        c.set_iface(
+            1,
+            IfType {
+                children: Some(vec![2]),
+                ..Default::default()
+            },
+        );
+        c.set_iface(
+            2,
+            IfType {
+                r#type: ComponentType::TYPE_MODEL,
+                ..Default::default()
+            },
+        );
+        c.set_iface_mut(
+            2,
+            IfTypeMut {
+                model_anim: 0,
+                model_rotation: (3 << 16) | 0xfffc,
+                ..Default::default()
+            },
+        );
+        Renderer::animate_interface(&mut c, 1, 1);
+        let count = allocations(|| {
+            for _ in 0..1000 {
+                Renderer::animate_interface(&mut c, 1, 2);
+            }
+        });
+        assert_eq!(count, 0, "{revision:?} interface updates must not allocate");
+        let model = c.if_(2).unwrap();
+        let expected = if revision.is_377() {
+            (1907, 188)
+        } else {
+            (0, 0)
+        };
+        assert_eq!((model.model_xan, model.model_yan), expected);
+    }
+    eprintln!("IfTypeMut size: {} bytes", std::mem::size_of::<IfTypeMut>());
 }

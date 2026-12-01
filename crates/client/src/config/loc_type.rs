@@ -6,15 +6,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::config::Cache;
 use crate::dash3d::loc_angle::LocAngle;
+use crate::dash3d::model::RenderModel;
 use crate::dash3d::LocShape;
 use crate::dash3d::{AnimFrame, Model};
 use crate::datastruct::{LinkableTrait, Links, LruCache};
 use crate::io::{JagFile, OnDemand, Packet};
+use crate::render::budget::{ByteBudget, RenderLimit};
 
 /// LRU payload: the loc transform cache stores an `Arc` so two heads share
 /// the same decoded geometry instead of cloning `Model` on every `find`.
 struct CachedLoc {
-    model: Arc<Model>,
+    model: Arc<RenderModel>,
     links: Links,
 }
 
@@ -27,7 +29,7 @@ impl LinkableTrait for CachedLoc {
     }
     fn sentinel() -> Self {
         CachedLoc {
-            model: Arc::new(Model::default()),
+            model: Arc::new(RenderModel::default()),
             links: Links::new(0),
         }
     }
@@ -46,9 +48,69 @@ fn mc2() -> &'static Mutex<LruCache<CachedLoc>> {
     CACHE.get_or_init(|| Mutex::new(LruCache::new(30)))
 }
 
+#[cfg(feature = "render-test-hooks")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderTestLocCacheLayout {
+    pub raw_cache: super::RenderTestCacheLayout,
+    pub transformed_cache: super::RenderTestCacheLayout,
+    pub arc_header_bytes: usize,
+    pub model_value_bytes: usize,
+}
+
+#[cfg(feature = "render-test-hooks")]
+pub fn render_test_cache_layout() -> Option<RenderTestLocCacheLayout> {
+    Some(RenderTestLocCacheLayout {
+        raw_cache: super::render_test_cache_layout::<CachedLoc>(500)?,
+        transformed_cache: super::render_test_cache_layout::<CachedLoc>(30)?,
+        arc_header_bytes: 2 * std::mem::size_of::<usize>(),
+        model_value_bytes: std::mem::size_of::<Model>(),
+    })
+}
+
 /// `LocShape.CENTREPIECE_STRAIGHT` from `dash3d/LocShape.ts`; the only shape
 /// the `active` fixup compares against.
 const CENTREPIECE_STRAIGHT: i32 = 10;
+/// A location morph selector shared by the legacy and revision-377 loaders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocMorph {
+    pub varbit: i32,
+    pub varp: i32,
+    pub targets: Vec<i32>,
+}
+
+impl Cache {
+    /// Resolve the current location form selected by its varbit or varp.
+    pub fn resolve_loc(&self, id: usize, varps: &[i32]) -> Option<&LocType> {
+        let loc = self.locs.get(id)?;
+        let Ok(index) = self
+            .loc_morphs
+            .binary_search_by_key(&id, |(loc_id, _)| *loc_id)
+        else {
+            return Some(loc);
+        };
+        let morph = &self.loc_morphs[index].1;
+        let selector = if morph.varbit != -1 {
+            let bit = self.varbits.get(usize::try_from(morph.varbit).ok()?)?;
+            if bit.startbit < 0 || bit.endbit < bit.startbit || bit.endbit > 31 {
+                return None;
+            }
+            let value = *varps.get(usize::try_from(bit.basevar).ok()?)?;
+            let mask = (u32::MAX >> (31 - (bit.endbit - bit.startbit))) as i32;
+            (value >> bit.startbit) & mask
+        } else {
+            *varps.get(usize::try_from(morph.varp).ok()?)?
+        };
+        let target = *morph.targets.get(usize::try_from(selector).ok()?)?;
+        self.locs.get(usize::try_from(target).ok()?)
+    }
+
+    /// Opcode 77 makes even an unanimated root a dynamic model source.
+    pub fn loc_has_morph(&self, id: usize) -> bool {
+        self.loc_morphs
+            .binary_search_by_key(&id, |(loc_id, _)| *loc_id)
+            .is_ok()
+    }
+}
 
 pub struct LocType {
     pub id: i32,
@@ -129,17 +191,24 @@ impl Default for LocType {
 }
 
 impl LocType {
+    /// Decode location definitions while keeping the morph sidecar internal.
     pub fn unpack(jag: &JagFile) -> Vec<LocType> {
+        Self::unpack_locs_with_morphs(jag).0
+    }
+
+    /// Decode location definitions and the morph sidecar used by `Cache`.
+    pub fn unpack_locs_with_morphs(jag: &JagFile) -> (Vec<LocType>, Vec<(usize, LocMorph)>) {
         let Some(data) = jag.read("loc.dat") else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let Some(idx_data) = jag.read("loc.idx") else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let mut dat = Packet::new(data);
         let mut idx = Packet::new(idx_data);
         let num = idx.g2();
         let mut list = Vec::with_capacity(num as usize);
+        let mut loc_morphs = Vec::new();
         let mut offset = 2usize;
         for id in 0..num {
             let size = idx.g2();
@@ -148,15 +217,19 @@ impl LocType {
                 id,
                 ..LocType::default()
             };
-            loc.decode(&mut dat);
+            let morph = loc.decode(&mut dat);
             list.push(loc);
+            if let Some(morph) = morph {
+                loc_morphs.push((id as usize, morph));
+            }
             offset += size as usize;
         }
-        list
+        (list, loc_morphs)
     }
 
-    fn decode(&mut self, dat: &mut Packet) {
+    fn decode(&mut self, dat: &mut Packet) -> Option<LocMorph> {
         let mut active = -1;
+        let mut morph = None;
         loop {
             let code = dat.g1();
             if code == 0 {
@@ -245,6 +318,20 @@ impl LocType {
                 73 => self.forcedecor = true,
                 74 => self.breakroutefinding = true,
                 75 => self.raiseobject = dat.g1(),
+                77 => {
+                    let varbit = dat.g2();
+                    let count = dat.g1() as usize;
+                    let mut targets = Vec::with_capacity(count + 1);
+                    for _ in 0..=count {
+                        let target = dat.g2();
+                        targets.push(if target == 65535 { -1 } else { target });
+                    }
+                    morph = Some(LocMorph {
+                        varbit: if varbit == 65535 { -1 } else { varbit },
+                        varp: -1,
+                        targets,
+                    });
+                }
                 _ => eprintln!("Error unrecognised loc config code: {code}"),
             }
         }
@@ -272,6 +359,7 @@ impl LocType {
         if self.raiseobject == -1 {
             self.raiseobject = if self.blockwalk { 1 } else { 0 };
         }
+        morph
     }
 
     /// `getModel`-availability gate without decoding (Task 3b): the sim
@@ -412,7 +500,7 @@ impl LocType {
             height_nw,
             transform_id,
         )
-        .map(|shared| (*shared).clone())
+        .map(|shared| shared.as_ref().as_ref().clone())
     }
 
     /// Shared form of `get_model`: hill-skew/sharelight still copy, but a
@@ -428,15 +516,12 @@ impl LocType {
         height_ne: i32,
         height_nw: i32,
         transform_id: i32,
-    ) -> Option<Arc<Model>> {
+    ) -> Option<Arc<RenderModel>> {
         let mut modified = self.build_model(shape, angle, transform_id)?;
 
         if self.hillskew || self.sharelight {
-            modified = Arc::new(Model::hill_skew_copy(
-                &modified,
-                self.hillskew,
-                self.sharelight,
-            ));
+            modified =
+                Arc::new(Model::hill_skew_copy(&modified, self.hillskew, self.sharelight).into());
         }
 
         if self.hillskew {
@@ -462,10 +547,168 @@ impl LocType {
         Some(modified)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_get_model_for_render(
+        &self,
+        _cache: &Cache,
+        shape: i32,
+        angle: i32,
+        height_sw: i32,
+        height_se: i32,
+        height_ne: i32,
+        height_nw: i32,
+        transform_id: i32,
+        budget: &ByteBudget,
+    ) -> Result<Option<RenderModel>, RenderLimit> {
+        let Some(model_ids) = self.model.as_deref() else {
+            return Ok(None);
+        };
+        let model_ids = if let Some(shapes) = self.shape.as_deref() {
+            let Some(index) = shapes.iter().position(|&candidate| candidate == shape) else {
+                return Ok(None);
+            };
+            let Some(&id) = model_ids.get(index) else {
+                return Ok(None);
+            };
+            if id == -1 {
+                return Ok(None);
+            }
+            &model_ids[index..index + 1]
+        } else {
+            if shape != LocShape::CENTREPIECE_STRAIGHT {
+                return Ok(None);
+            }
+            model_ids
+        };
+        if model_ids.is_empty() {
+            return Ok(None);
+        }
+
+        let flip = self.mirror != (angle > 3);
+        let (loaded, _loaded_charge) =
+            crate::dash3d::model_source::try_load_models_for_render(model_ids, budget)?;
+        let mut loaded = loaded;
+        if loaded.iter().any(Option::is_none) {
+            return Ok(None);
+        }
+        if flip {
+            for model in loaded.iter_mut().flatten() {
+                model.mirror();
+            }
+        }
+        let Some(base) = (if loaded.len() == 1 {
+            loaded.into_iter().next().flatten()
+        } else {
+            Some(Model::try_combine_for_anim(&loaded, loaded.len(), budget)?)
+        }) else {
+            return Ok(None);
+        };
+
+        let scaled = self.resizex != 128 || self.resizey != 128 || self.resizez != 128;
+        let translated = self.offsetx != 0 || self.offsety != 0 || self.offsetz != 0;
+        let mut model = Model::try_copy_for_anim(
+            &base,
+            self.recol_s.is_none(),
+            AnimFrame::animate_transparencies(transform_id),
+            angle == LocAngle::WEST && transform_id == -1 && !scaled && !translated,
+            budget,
+        )?;
+        if transform_id != -1 {
+            model.try_prepare_anim_for_render(budget)?;
+            model.animate(transform_id);
+            model.label_faces = None;
+            model.label_vertices = None;
+        }
+        for _ in 0..angle {
+            model.rotate90();
+        }
+        if let (Some(rs), Some(rd)) = (&self.recol_s, &self.recol_d) {
+            for i in 0..rs.len() {
+                model.recolour(rs[i] as i32, rd[i] as i32);
+            }
+        }
+        if scaled {
+            model.resize(self.resizex, self.resizey, self.resizez);
+        }
+        if translated {
+            model.translate(self.offsety, self.offsetx, self.offsetz);
+        }
+        model.try_calculate_normals_for_render(
+            (self.ambient & 0xff) + 64,
+            (self.contrast & 0xff) * 5 + 768,
+            -50,
+            -10,
+            -50,
+            !self.sharelight,
+            budget,
+        )?;
+        if self.raiseobject == 1 {
+            model.obj_raise = model.min_y;
+        }
+        if self.hillskew || self.sharelight {
+            model = Model::try_hill_skew_copy(&model, self.hillskew, self.sharelight, budget)?;
+        }
+        if self.hillskew {
+            let model: &mut Model = &mut model;
+            let ground_y = (height_sw + height_se + height_ne + height_nw) / 4;
+            let num_points = model.num_points as usize;
+            let x = model
+                .point_x
+                .as_ref()
+                .ok_or_else(|| RenderLimit::new(budget.resource(), usize::MAX, budget.maximum()))?;
+            let z = model
+                .point_z
+                .as_ref()
+                .ok_or_else(|| RenderLimit::new(budget.resource(), usize::MAX, budget.maximum()))?;
+            let y = model
+                .point_y
+                .as_mut()
+                .ok_or_else(|| RenderLimit::new(budget.resource(), usize::MAX, budget.maximum()))?;
+            for i in 0..num_points {
+                let height_s = height_sw + (((height_se - height_sw) * (x[i] + 64)) / 128);
+                let height_n = height_nw + (((height_ne - height_nw) * (x[i] + 64)) / 128);
+                let height = height_s + (((height_n - height_s) * (z[i] + 64)) / 128);
+                y[i] += height - ground_y;
+            }
+            model.recalc_bounding_cylinder();
+        }
+        Ok(Some(model))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_get_model_shared_for_render(
+        &self,
+        cache: &Cache,
+        shape: i32,
+        angle: i32,
+        height_sw: i32,
+        height_se: i32,
+        height_ne: i32,
+        height_nw: i32,
+        transform_id: i32,
+        budget: &ByteBudget,
+    ) -> Result<Option<Arc<RenderModel>>, RenderLimit> {
+        let Some(model) = self.try_get_model_for_render(
+            cache,
+            shape,
+            angle,
+            height_sw,
+            height_se,
+            height_ne,
+            height_nw,
+            transform_id,
+            budget,
+        )?
+        else {
+            return Ok(None);
+        };
+        model.try_into_arc_for_render(budget).map(Some)
+    }
+
     /// `buildModel(shape, angle, transformId)` from client-ts. `typecode`
     /// (the `mc2` key) is computed once up front; the TS computes it in each
     /// branch with the same result.
-    fn build_model(&self, shape: i32, angle: i32, transform_id: i32) -> Option<Arc<Model>> {
+    fn build_model(&self, shape: i32, angle: i32, transform_id: i32) -> Option<Arc<RenderModel>> {
         let typecode = if let Some(shapes) = &self.shape {
             let mut index = 0i64;
             for (i, &s) in shapes.iter().enumerate() {
@@ -482,7 +725,7 @@ impl LocType {
             (((transform_id as i64) + 1) << 32) + ((self.id as i64) << 6) + angle as i64
         };
 
-        let mut model: Option<Arc<Model>> = None;
+        let mut model: Option<Arc<RenderModel>> = None;
 
         if self.shape.is_none() {
             if shape != LocShape::CENTREPIECE_STRAIGHT {
@@ -515,7 +758,7 @@ impl LocType {
                         if flip {
                             m.mirror();
                         }
-                        let arc = Arc::new(m);
+                        let arc = Arc::new(m.into());
                         cache.put(
                             CachedLoc {
                                 model: Arc::clone(&arc),
@@ -528,14 +771,14 @@ impl LocType {
                 };
 
                 if model_count > 1 {
-                    temp.push(Some((*loaded).clone()));
+                    temp.push(Some(loaded.as_ref().as_ref().clone()));
                 } else {
                     model = Some(loaded);
                 }
             }
 
             if model_count > 1 {
-                model = Some(Arc::new(Model::combine_for_anim(&temp, model_count)));
+                model = Some(Arc::new(Model::combine_for_anim(&temp, model_count).into()));
             }
         } else {
             let mut index = -1;
@@ -581,7 +824,7 @@ impl LocType {
                     if flip {
                         m.mirror();
                     }
-                    let arc = Arc::new(m);
+                    let arc = Arc::new(m.into());
                     cache.put(
                         CachedLoc {
                             model: Arc::clone(&arc),
@@ -644,7 +887,7 @@ impl LocType {
             modified.obj_raise = modified.min_y;
         }
 
-        let arc = Arc::new(modified);
+        let arc = Arc::new(modified.into());
         mc2().lock().unwrap().put(
             CachedLoc {
                 model: Arc::clone(&arc),

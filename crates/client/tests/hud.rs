@@ -1,9 +1,12 @@
 // IF_SETICON / IF_SHOWICON / IF_OPENSIDE / IF_CLOSE handlers and the
 // side-tab state they drive (side_icon / active_icon / side_modal_id /
 // chat_modal_id), plus `draw_interface` drawing the active tab's interface
-// into `area_side`. The /tmp cache has no packs, so `Client::new` falls back
-// to `Cache::default()` and never touches the network (the /crc fetch on
-// 127.0.0.1 is refused instantly).
+// Default clients use an isolated empty cache and a closed loopback origin,
+// so tests cannot inherit local interface packs or engine checksum data.
+#[path = "common/isolation.rs"]
+mod isolation;
+
+use isolation::IsolatedClient;
 use std::sync::Arc;
 
 use client::client::{CheatAdmission, CheatRefusal, CheatSend, Client, ClientConfig, ClientPlayer};
@@ -14,14 +17,21 @@ use client::io::{ClientProt, JagFile, Packet};
 use client::render::Renderer;
 use client::wordfilter::WordPack;
 
-fn client() -> Client {
-    Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: "/tmp".into(),
-        members: true,
-        lowmem: false,
-    })
+fn client() -> IsolatedClient {
+    IsolatedClient::new(client::client::ClientRevision::R274, None)
+}
+fn client_with_cache(cache_dir: String) -> IsolatedClient {
+    IsolatedClient::with_config_preserving_cache(
+        ClientConfig {
+            host: "127.0.0.1".into(),
+            port: 43594,
+            cache_dir,
+            members: true,
+            lowmem: false,
+        },
+        client::client::ClientRevision::R274,
+        None,
+    )
 }
 
 #[test]
@@ -76,15 +86,10 @@ fn sideicons_load_from_media() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("media").is_file() {
+        eprintln!("SKIP sideicons_load_from_media: local media pack is missing");
         return;
     }
-    let mut c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     c.ingame = true;
     r.game_draw(&mut c);
     assert!(r.media.sideicons.iter().any(|s| s.is_some()));
@@ -243,15 +248,10 @@ fn draw_interface_text_writes_pixels() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("title").is_file() {
+        eprintln!("SKIP draw_interface_text_writes_pixels: local title pack is missing");
         return;
     }
-    let mut c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     c.ingame = true;
     r.game_draw(&mut c); // loads the p11/p12/b12/q8 fonts from the title jag
 
@@ -283,7 +283,8 @@ fn draw_interface_text_writes_pixels() {
 
     let mut map = PixMap::new(100, 50);
     let mut surface = Pix2D::with_pixels(&mut map.pixels, map.width, map.height);
-    r.draw_interface(&mut c, 1, 0, 0, 0, &mut surface);
+    r.draw_interface(&mut c, 1, 0, 0, 0, &mut surface)
+        .expect("unscoped fixture interface draw succeeds");
     assert!(map.pixels.iter().any(|&p| p != 0));
 }
 
@@ -293,15 +294,10 @@ fn iftype_keeps_graphic_name() {
     // the logout tab's red button is a TYPE_GRAPHIC sibling of its text
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("interface").is_file() {
+        eprintln!("SKIP iftype_keeps_graphic_name: local interface pack is missing");
         return;
     }
-    let mut c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     c.ingame = true;
     r.game_draw(&mut c);
     assert!(
@@ -316,15 +312,10 @@ fn draw_graphic_writes_pixels() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("media").is_file() {
+        eprintln!("SKIP draw_graphic_writes_pixels: local media pack is missing");
         return;
     }
-    let mut c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     c.ingame = true;
     r.game_draw(&mut c);
 
@@ -355,7 +346,8 @@ fn draw_graphic_writes_pixels() {
 
     let mut map = PixMap::new(190, 261);
     let mut surface = Pix2D::with_pixels(&mut map.pixels, map.width, map.height);
-    r.draw_interface(&mut c, 1, 0, 0, 0, &mut surface);
+    r.draw_interface(&mut c, 1, 0, 0, 0, &mut surface)
+        .expect("unscoped fixture interface draw succeeds");
     assert!(
         map.pixels.iter().any(|&p| p != 0),
         "the TYPE_GRAPHIC sprite should plot into the surface"
@@ -367,15 +359,10 @@ fn draw_side_text_component_writes_pixels() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("interface").is_file() {
+        eprintln!("SKIP draw_side_text_component_writes_pixels: local interface pack is missing");
         return;
     }
-    let mut c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     c.ingame = true;
     r.game_draw(&mut c);
     let before = r.area_side.as_ref().unwrap().pixels.clone();
@@ -625,15 +612,10 @@ fn draw_chat_renders_type0_line_and_input() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("title").is_file() {
+        eprintln!("SKIP draw_chat_renders_type0_line_and_input: local title pack is missing");
         return;
     }
-    let mut c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     c.ingame = true;
     r.game_draw(&mut c); // loads p12 from the title jag
     c.add_chat(0, "hello", "");
@@ -669,14 +651,8 @@ fn sprite_fill_colour(sprite: &Pix8) -> i32 {
 }
 
 /// A client whose `media` sprites and fonts are loaded (`prepare_game`).
-fn chat_client(cache: &str, r: &mut Renderer) -> Client {
-    let mut c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache.into(),
-        members: true,
-        lowmem: false,
-    });
+fn chat_client(cache: &str, r: &mut Renderer) -> IsolatedClient {
+    let mut c = client_with_cache(cache.to_owned());
     c.ingame = true;
     r.game_draw(&mut c);
     c
@@ -696,6 +672,7 @@ fn prepare_game_depacks_mod_icons() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("media").is_file() {
+        eprintln!("SKIP prepare_game_depacks_mod_icons: local media pack is missing");
         return;
     }
     let _c = chat_client(&cache, &mut r);
@@ -714,6 +691,7 @@ fn draw_chat_plots_cr1_crown() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("media").is_file() {
+        eprintln!("SKIP draw_chat_plots_cr1_crown: local media pack is missing");
         return;
     }
     let crown_colour = {
@@ -747,6 +725,7 @@ fn draw_chat_plots_cr2_crown_for_private() {
     // chatbox: the silver crown plots after the "From" label.
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("media").is_file() {
+        eprintln!("SKIP draw_chat_plots_cr2_crown_for_private: local media pack is missing");
         return;
     }
     let silver_colour = {
@@ -778,6 +757,7 @@ fn draw_private_messages_plots_cr1_crown() {
     // split private chat draws into area_game at y = 329 - line*13.
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("media").is_file() {
+        eprintln!("SKIP draw_private_messages_plots_cr1_crown: local media pack is missing");
         return;
     }
     let mut c = chat_client(&cache, &mut r);
@@ -817,15 +797,12 @@ fn draw_chat_social_overlay_draws_header_and_input() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("title").is_file() {
+        eprintln!(
+            "SKIP draw_chat_social_overlay_draws_header_and_input: local title pack is missing"
+        );
         return;
     }
-    let mut c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     c.ingame = true;
     r.game_draw(&mut c); // loads the b12 font from the title jag
     c.add_chat(0, "hidden by the overlay", "");
@@ -845,15 +822,12 @@ fn draw_chat_dialog_overlay_draws_header_and_input() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("title").is_file() {
+        eprintln!(
+            "SKIP draw_chat_dialog_overlay_draws_header_and_input: local title pack is missing"
+        );
         return;
     }
-    let mut c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     c.ingame = true;
     r.game_draw(&mut c); // loads the b12 font from the title jag
     c.add_chat(0, "hidden by the overlay", "");
@@ -873,15 +847,12 @@ fn draw_reboot_timer_overlay_draws_system_update() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("title").is_file() {
+        eprintln!(
+            "SKIP draw_reboot_timer_overlay_draws_system_update: local title pack is missing"
+        );
         return;
     }
-    let mut c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     c.ingame = true;
     c.scene_state = 2; // game_draw_main (and its overlays) run only in-scene
     r.game_draw(&mut c); // loads the p12 font from the title jag
@@ -909,7 +880,8 @@ fn draw_text(c: &mut Client, r: &mut Renderer, text: &IfType, m: &IfTypeMut) -> 
     c.set_iface_mut(2, m.clone());
     let mut map = PixMap::new(100, 50);
     let mut surface = Pix2D::with_pixels(&mut map.pixels, map.width, map.height);
-    r.draw_interface(c, 1, 0, 0, 0, &mut surface);
+    r.draw_interface(c, 1, 0, 0, 0, &mut surface)
+        .expect("unscoped fixture interface draw succeeds");
     map
 }
 
@@ -990,15 +962,10 @@ fn draw_interface_substitutes_percent1() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("title").is_file() {
+        eprintln!("SKIP draw_interface_substitutes_percent1: local title pack is missing");
         return;
     }
-    let mut c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     c.ingame = true;
     r.game_draw(&mut c); // loads the p11/p12/b12/q8 fonts from the title jag
     c.stat_effective_level[0] = 12;
@@ -1145,16 +1112,19 @@ fn side_click_close_button_sends_close_modal() {
 }
 
 #[test]
-fn close_modal_clears_resumed_pause_button() {
+fn close_button_clears_pause_only_for_an_open_side_modal() {
     let _r = Renderer::new(false);
-    let mut c = client();
-    let root = side_layer(1, vec![2], vec![0], vec![0], 190, 261);
-    let button = side_button(2, ButtonType::BUTTON_CLOSE, "", 0, 0, 190, 20);
-    bind_side(&mut c, 1, vec![(root, IfTypeMut::default()), button]);
-    c.resumed_pause_button = true;
-    click_side(&mut c, 560, 210);
-    assert_eq!(c.side_modal_id, -1);
-    assert!(!c.resumed_pause_button);
+    for modal_open in [false, true] {
+        let mut c = client();
+        let root = side_layer(1, vec![2], vec![0], vec![0], 190, 261);
+        let button = side_button(2, ButtonType::BUTTON_CLOSE, "", 0, 0, 190, 20);
+        bind_side(&mut c, 1, vec![(root, IfTypeMut::default()), button]);
+        c.side_modal_id = if modal_open { 1 } else { -1 };
+        c.resumed_pause_button = true;
+        click_side(&mut c, 560, 210);
+        assert_eq!(c.side_modal_id, -1);
+        assert_eq!(c.resumed_pause_button, !modal_open);
+    }
 }
 
 #[test]
@@ -1404,15 +1374,12 @@ fn side_click_real_logout_text_sends_if_button() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("interface").is_file() {
+        eprintln!(
+            "SKIP side_click_real_logout_text_sends_if_button: local interface pack is missing"
+        );
         return;
     }
-    let mut c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     c.ingame = true;
     r.game_draw(&mut c);
 
@@ -1473,6 +1440,7 @@ fn iftype_unpack_keeps_inv_background_names() {
     let _r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("interface").is_file() {
+        eprintln!("SKIP iftype_unpack_keeps_inv_background_names: local interface pack is missing");
         return;
     }
     let jag = JagFile::new(std::fs::read(format!("{cache}/interface")).unwrap());
@@ -1572,15 +1540,10 @@ fn draw_interface_inv_text_writes_obj_name() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("title").is_file() {
+        eprintln!("SKIP draw_interface_inv_text_writes_obj_name: local title pack is missing");
         return;
     }
-    let mut c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     c.ingame = true;
     r.game_draw(&mut c); // fonts
     let layer = IfType {
@@ -1612,7 +1575,8 @@ fn draw_interface_inv_text_writes_obj_name() {
     }
     let mut pixels = vec![0i32; 200 * 50];
     let mut surface = Pix2D::with_pixels(&mut pixels, 200, 50);
-    r.draw_interface(&mut c, 1, 0, 0, 0, &mut surface);
+    r.draw_interface(&mut c, 1, 0, 0, 0, &mut surface)
+        .expect("unscoped fixture interface draw succeeds");
     assert!(
         pixels.iter().any(|&p| p != 0),
         "inv-text should plot the obj name"
@@ -1673,15 +1637,10 @@ fn draw_chat_modal_clears_stale_chat_lines() {
     // line pixels (regression: the modal branch used to early-return).
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("media").is_file() {
+        eprintln!("SKIP draw_chat_modal_clears_stale_chat_lines: local media pack is missing");
         return;
     }
-    let mut c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     c.ingame = true;
     r.game_draw(&mut c); // chatback + fonts
     c.add_chat(0, "hello", ""); // a black type-0 line (redraw_chat set)
@@ -1836,7 +1795,157 @@ fn animate_interface_advances_model_frame() {
 }
 
 #[test]
-fn if_anim_reset_zeros_nested_layer_child() {
+fn animate_interface_recurses_into_each_revisions_java_child_type() {
+    use client::io::ClientRevision;
+
+    for revision in [
+        ClientRevision::R274,
+        ClientRevision::R289,
+        ClientRevision::R377,
+    ] {
+        for nested_type in [ComponentType::TYPE_LAYER, ComponentType::TYPE_UNUSED] {
+            let mut c = IsolatedClient::new(revision, None);
+            c.set_iface(
+                1,
+                IfType {
+                    children: Some(vec![2, -1, 4]),
+                    ..Default::default()
+                },
+            );
+            c.set_iface(
+                2,
+                IfType {
+                    id: 2,
+                    r#type: nested_type,
+                    children: Some(vec![3]),
+                    ..Default::default()
+                },
+            );
+            for id in [3, 4] {
+                c.set_iface(
+                    id,
+                    IfType {
+                        r#type: ComponentType::TYPE_MODEL,
+                        ..Default::default()
+                    },
+                );
+                c.set_iface_mut(
+                    id,
+                    IfTypeMut {
+                        model_anim: 0,
+                        ..Default::default()
+                    },
+                );
+            }
+            Arc::get_mut(&mut c.cache).unwrap().seqs = vec![SeqType {
+                num_frames: 2,
+                frames: Some(vec![0, 0]),
+                iframes: Some(vec![-1, -1]),
+                delay: Some(vec![1, 1]),
+                loops: 2,
+                ..Default::default()
+            }];
+            // J274 Client.java:1410 / J289:10424 use 1; J377:11558 uses 0.
+            let recurses = if revision.is_377() {
+                nested_type == ComponentType::TYPE_LAYER
+            } else {
+                nested_type == ComponentType::TYPE_UNUSED
+            };
+            assert_eq!(
+                Renderer::animate_interface(&mut c, 1, 2),
+                recurses,
+                "{revision:?} nested type {nested_type}"
+            );
+            let model = c.if_(3).unwrap();
+            assert_eq!(
+                (model.anim_frame, model.anim_cycle),
+                (
+                    i32::from(recurses),
+                    i32::from(recurses && revision.is_377())
+                )
+            );
+            assert_eq!(c.if_(4).unwrap().anim_frame, 0, "stop at the -1 child");
+        }
+    }
+}
+
+#[test]
+fn r377_rotation_packet_advances_model_angles_and_zero_stops_it() {
+    use client::io::ClientRevision;
+
+    for (x_speed, y_speed, delta, expected) in [
+        (3i16, -4i16, 2, (4, 2041)),
+        (-32768, 32767, 3, (2046, 2046)),
+        (-1, 1, 2, (2044, 3)),
+    ] {
+        let mut c = IsolatedClient::with_revision(
+            ClientConfig {
+                host: String::new(),
+                port: 0,
+                cache_dir: String::new(),
+                members: true,
+                lowmem: false,
+            },
+            ClientRevision::R377,
+        );
+        c.set_iface(
+            1,
+            IfType {
+                children: Some(vec![2, 3, -1, 4]),
+                ..Default::default()
+            },
+        );
+        for (id, kind) in [
+            (2, ComponentType::TYPE_MODEL),
+            (3, ComponentType::TYPE_UNUSED),
+            (4, ComponentType::TYPE_MODEL),
+        ] {
+            c.set_iface(
+                id,
+                IfType {
+                    id: id as i32,
+                    r#type: kind,
+                    ..Default::default()
+                },
+            );
+            c.set_iface_mut(
+                id,
+                IfTypeMut {
+                    model_anim: -1,
+                    model_xan: 2046,
+                    model_yan: 1,
+                    ..Default::default()
+                },
+            );
+            // IF_SETROTATION: BE x speed, BE biased component, LE y speed.
+            let mut bytes = x_speed.to_be_bytes().to_vec();
+            bytes.extend_from_slice(&[0, (id as u8).wrapping_add(128)]);
+            bytes.extend_from_slice(&y_speed.to_le_bytes());
+            c.ingame = true;
+            c.ptype = 18;
+            c.psize = 6;
+            c.handle_packet(18, &mut Packet::new(bytes));
+            assert!(c.ingame, "valid IF_SETROTATION must be applied");
+            assert_eq!(c.ptype, -1);
+        }
+        assert!(Renderer::animate_interface(&mut c, 1, delta));
+        let model = c.if_(2).unwrap();
+        assert_eq!((model.model_xan, model.model_yan), expected);
+        for id in [3, 4] {
+            let untouched = c.if_(id).unwrap();
+            assert_eq!((untouched.model_xan, untouched.model_yan), (2046, 1));
+        }
+        c.ptype = 18;
+        c.psize = 6;
+        c.handle_packet(18, &mut Packet::new(vec![0, 0, 0, 130, 0, 0]));
+        assert!(!Renderer::animate_interface(&mut c, 1, delta));
+        let stopped = c.if_(2).unwrap();
+        assert_eq!((stopped.model_xan, stopped.model_yan), expected);
+    }
+}
+
+#[test]
+fn if_anim_reset_preserves_nested_layer_child() {
     let _r = Renderer::new(false);
     let mut c = client();
     let root = IfType {
@@ -1864,8 +1973,8 @@ fn if_anim_reset_zeros_nested_layer_child() {
     c.set_iface(3, model);
     c.set_iface_mut(3, model_mut);
     c.if_anim_reset(1);
-    assert_eq!(c.if_(3).unwrap().anim_frame, 0);
-    assert_eq!(c.if_(3).unwrap().anim_cycle, 0);
+    assert_eq!(c.if_(3).unwrap().anim_frame, 4);
+    assert_eq!(c.if_(3).unwrap().anim_cycle, 9);
 }
 
 #[test]
@@ -1949,15 +2058,10 @@ fn draw_icons_blinks_flashing_tab() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("media").is_file() {
+        eprintln!("SKIP draw_icons_blinks_flashing_tab: local media pack is missing");
         return;
     }
-    let mut c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     c.ingame = true;
     c.side_icon[3] = 1;
     c.active_icon = 0; // flash stays (flash tab != active tab)
@@ -2068,7 +2172,8 @@ fn hidden_layer_draws_when_hovered() {
     c.set_iface_mut(2, rect_mut);
     let mut pixels = vec![0i32; 20 * 20];
     let mut surface = Pix2D::with_pixels(&mut pixels, 20, 20);
-    r.draw_interface(&mut c, 1, 0, 0, 0, &mut surface);
+    r.draw_interface(&mut c, 1, 0, 0, 0, &mut surface)
+        .expect("unscoped fixture interface draw succeeds");
     assert_eq!(pixels[0] & 0xffffff, 0x112233);
 }
 
@@ -2155,13 +2260,15 @@ fn hovered_rect_uses_colour_over() {
 
     let mut plain = vec![0i32; 20 * 20];
     let mut plain_surface = Pix2D::with_pixels(&mut plain, 20, 20);
-    r.draw_interface(&mut c, 1, 0, 0, 0, &mut plain_surface);
+    r.draw_interface(&mut c, 1, 0, 0, 0, &mut plain_surface)
+        .expect("unscoped fixture interface draw succeeds");
     assert_eq!(plain[0] & 0xffffff, 0x112233);
 
     c.over_side_com_id = 2;
     let mut hovered = vec![0i32; 20 * 20];
     let mut hovered_surface = Pix2D::with_pixels(&mut hovered, 20, 20);
-    r.draw_interface(&mut c, 1, 0, 0, 0, &mut hovered_surface);
+    r.draw_interface(&mut c, 1, 0, 0, 0, &mut hovered_surface)
+        .expect("unscoped fixture interface draw succeeds");
     assert_eq!(hovered[0] & 0xffffff, 0xff0000);
 }
 
@@ -2236,15 +2343,10 @@ fn resumed_pause_button_text_is_please_wait() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("title").is_file() {
+        eprintln!("SKIP resumed_pause_button_text_is_please_wait: local title pack is missing");
         return;
     }
-    let mut c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     c.ingame = true;
     r.game_draw(&mut c); // loads the p11/p12/b12/q8 fonts from the title jag
 
@@ -2285,15 +2387,10 @@ fn active_text_uses_text2() {
     let mut r = Renderer::new(false);
     let cache = client::cache_dir().display().to_string();
     if !std::path::Path::new(&cache).join("title").is_file() {
+        eprintln!("SKIP active_text_uses_text2: local title pack is missing");
         return;
     }
-    let mut c = Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    });
+    let mut c = client_with_cache(cache);
     c.ingame = true;
     r.game_draw(&mut c); // loads the p11/p12/b12/q8 fonts from the title jag
 

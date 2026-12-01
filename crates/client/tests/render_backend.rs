@@ -4,6 +4,12 @@ mod gpu_serial;
 #[path = "common/scene_fixture.rs"]
 mod scene_fixture;
 
+#[cfg(not(feature = "render-test-hooks"))]
+#[path = "common/isolation.rs"]
+mod isolation;
+#[cfg(feature = "render-test-hooks")]
+use scene_fixture::isolation;
+
 // Task 4 (render backend seam): a frame routes through the renderer's
 // backend as `begin` → `scene` → `chrome` → `finish`, in order, on both
 // frame paths (`game_draw` in-game, `title_screen_draw` on the login
@@ -22,7 +28,9 @@ use std::rc::Rc;
 
 use client::client::{Client, ClientConfig};
 use client::graphics::PixMap;
-use client::render::backend::{BackendKind, FrameKind, FrameOutput, RenderBackend, TextureHandle};
+use client::render::backend::{
+    BackendKind, FrameKind, FrameOutput, RenderBackend, SceneProgress, TextureHandle,
+};
 use client::render::Renderer;
 use std::process::Command;
 
@@ -70,11 +78,11 @@ fn count_overlay_entry(point: client::render::backend::gpu::test_hooks::SceneTes
     }
 }
 
-fn client() -> Client {
-    Client::new(ClientConfig {
+fn client() -> isolation::IsolatedClient {
+    isolation::IsolatedClient::with_default_config(ClientConfig {
         host: "127.0.0.1".into(),
         port: 43594,
-        cache_dir: "/tmp".into(),
+        cache_dir: String::new(),
         members: true,
         lowmem: false,
     })
@@ -110,14 +118,17 @@ fn renderer_backend_selection() {
     // In-game frame: `mainredraw`'s `game_draw` path.
     let log = CallLog::default();
     let mut r = Renderer::with_backend(Box::new(StubBackend { log: log.clone() }), false);
+    assert_eq!(r.scene_progress(), SceneProgress::NoScene);
+    assert!(!r.has_valid_scene());
     let mut c = client();
     c.set_draw(true);
     c.ingame = true;
     let output = r.game_draw(&mut c);
     assert_eq!(*log.0.borrow(), ["begin", "scene", "chrome", "finish"]);
+    assert_eq!(r.scene_progress(), SceneProgress::NoScene);
+    assert!(!r.has_valid_scene());
     // The stub's own (backend-owned) output comes back untouched.
     assert!(matches!(output, FrameOutput::PixMap(_)));
-
     // Title frame: `mainredraw`'s `title_screen_draw` path routes the
     // same four stages.
     let log = CallLog::default();
@@ -184,13 +195,13 @@ fn dummy_handle() -> Option<TextureHandle> {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    Some(TextureHandle {
+    Some(TextureHandle::untracked(
         device,
         queue,
-        view: texture.create_view(&Default::default()),
-        width: 1,
-        height: 1,
-    })
+        texture.create_view(&Default::default()),
+        1,
+        1,
+    ))
 }
 
 impl RenderBackend for TextureBackend {
@@ -227,8 +238,8 @@ fn texture_backend_surfaces_owned_texture() {
     let FrameOutput::Texture(handle) = output else {
         unreachable!()
     };
-    assert_eq!(handle.width, 1);
-    assert_eq!(handle.height, 1);
+    assert_eq!(handle.width(), 1);
+    assert_eq!(handle.height(), 1);
     assert_eq!(handle.read_back(), vec![0]);
 }
 

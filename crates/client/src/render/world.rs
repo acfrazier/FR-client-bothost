@@ -29,10 +29,25 @@ use crate::core::world::{
     ground_h, tile_at, tile_at_mut, World, MAX_ACTIVE_OCCLUDERS, MAX_OCCLUDERS, OCCLUDER_LEVELS,
 };
 use crate::dash3d::{
-    wrapping_cross, ClientLocAnim, ClientObj, Ground, LocAngle, LocLayer, LocShape, Model,
-    QuickGround, SceneModel,
+    model::RenderModel, wrapping_cross, ClientLocAnim, ClientObj, Ground, LocAngle, LocLayer,
+    LocShape, Model, QuickGround, SceneModel,
 };
 use crate::graphics::{Pix2D, Pix3D, Pix3DDraw};
+use crate::render::budget::{
+    reserve_deque, reserve_vec, BudgetCharge, ByteBudget, RenderBudget, RenderLimit, RenderResource,
+};
+
+struct DebugList<I>(I);
+
+impl<I> std::fmt::Debug for DebugList<I>
+where
+    I: Iterator + Clone,
+    I::Item: std::fmt::Debug,
+{
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_list().entries(self.0.clone()).finish()
+    }
+}
 
 #[cfg(feature = "render-diagnostics")]
 macro_rules! render_trace {
@@ -366,6 +381,25 @@ const MINIMAP_ROTATE: [[usize; 16]; 4] = [
     [3, 7, 11, 15, 2, 6, 10, 14, 1, 5, 9, 13, 0, 4, 8, 12],
 ];
 
+#[derive(Default)]
+struct WorldStorageCharges {
+    visibility: Option<BudgetCharge>,
+    occluders: Option<BudgetCharge>,
+    occlusion: Option<BudgetCharge>,
+    sprite_buffer: Option<BudgetCharge>,
+    tiles: Option<BudgetCharge>,
+    linked: Option<BudgetCharge>,
+    sprite_models: Option<BudgetCharge>,
+    sprite_stamps: Option<BudgetCharge>,
+    share_map: Option<BudgetCharge>,
+    share_map2: Option<BudgetCharge>,
+    fill_queue: Option<BudgetCharge>,
+    overlays: Option<BudgetCharge>,
+    dynamic_indices: Option<BudgetCharge>,
+    dynamic_free: Option<BudgetCharge>,
+    sprite_arena: Option<BudgetCharge>,
+}
+
 /// The render-pass half of the scene world: per-frame camera/fill state,
 /// the visibility backing and the occlusion/picking scratch. Owned by
 /// `Renderer`; every method takes the sim `World` for the per-tile data.
@@ -435,6 +469,8 @@ pub struct RenderWorld {
     /// level-0 content); never mutated after the build, so each slot
     /// resolves once.
     linked_models: Vec<Option<Box<TileModels>>>,
+    /// One admission charge covers every boxed tile-model cache entry.
+    tile_model_charge: Option<BudgetCharge>,
     /// Parallel to the sim `World.sprites` arena: each sprite's resolved
     /// `SceneModel`. Scene sprites decode from their typecode; dynamic
     /// sprites (players/npcs/projectiles/spot-anims) get their model
@@ -450,6 +486,8 @@ pub struct RenderWorld {
     share_map2: Vec<i32>,
     /// The sim `World.build_generation` the caches were last cleared for.
     last_build_generation: u64,
+    head_misc: Option<ByteBudget>,
+    storage_charges: WorldStorageCharges,
 }
 
 /// The lazily-resolved per-tile models (Task 3b), held by `RenderWorld`
@@ -463,9 +501,9 @@ struct TileModels {
     obj_model_stamp: i32,
     wall_model1: Option<SceneModel>,
     wall_model2: Option<SceneModel>,
-    /// Placement identity for `wall_model2`. A 377 non-2 LOC_ANIM may retain
+    /// Placement identity for `wall_model2`. A non-2 LOC_ANIM may retain
     /// the cached Java `field1538` only while the wall itself remains.
-    wall_model_key: Option<(i32, i32, Option<crate::dash3d::wall::WallModel2State377>)>,
+    wall_model_key: Option<(i32, i32, Option<crate::dash3d::wall::WallModel2State>)>,
     decor_model: Option<SceneModel>,
     gd_model: Option<SceneModel>,
     obj_bottom: Option<SceneModel>,
@@ -473,8 +511,97 @@ struct TileModels {
     obj_top: Option<SceneModel>,
 }
 
+struct DetachedTileModels {
+    // Keep the box first so its allocation drops before its detached charge.
+    tile: Option<Box<TileModels>>,
+    charge: Option<BudgetCharge>,
+}
+
+impl DetachedTileModels {
+    fn empty() -> Self {
+        Self {
+            tile: None,
+            charge: None,
+        }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut TileModels> {
+        self.tile.as_deref_mut()
+    }
+}
+
+type PlacedLocModel = (i32, i32, i32, i32, RenderModel);
+type ObjModelSlots<'a> = (
+    &'a mut Option<SceneModel>,
+    &'a mut Option<SceneModel>,
+    &'a mut Option<SceneModel>,
+);
+
 impl RenderWorld {
+    fn retained_scene_models(&self) -> impl Iterator<Item = &SceneModel> {
+        self.tile_models
+            .iter()
+            .chain(&self.linked_models)
+            .flatten()
+            .flat_map(|tile| {
+                [
+                    &tile.wall_model1,
+                    &tile.wall_model2,
+                    &tile.decor_model,
+                    &tile.gd_model,
+                    &tile.obj_bottom,
+                    &tile.obj_middle,
+                    &tile.obj_top,
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .chain(self.sprite_models.iter().flatten())
+    }
+
+    /// Actual retained capacities, independent of budget reservations. Inline
+    /// model storage belongs to its container; only nested owned geometry is
+    /// added again. Shared process geometry is excluded; head-owned Arcs are
+    /// counted once by exact identity without allocating census scratch.
+    pub(crate) fn retained_render_bytes(&self) -> (usize, usize) {
+        use crate::render::budget::vec_capacity_bytes as bytes;
+        let mut models = 0;
+        let mut misc = bytes(&self.vis_backing)
+            + bytes(&self.active_occluders)
+            + bytes(&self.occlusion_cycle)
+            + bytes(&self.sprite_buffer)
+            + bytes(&self.tile_models)
+            + bytes(&self.linked_models)
+            + bytes(&self.sprite_models)
+            + bytes(&self.sprite_stamps)
+            + bytes(&self.share_map)
+            + bytes(&self.share_map2)
+            + self.fill_queue.capacity() * std::mem::size_of::<(i32, i32, i32, i32)>();
+        for (index, model) in self.retained_scene_models().enumerate() {
+            models += model.retained_bytes() - std::mem::size_of::<SceneModel>();
+            if let SceneModel::Shared(shared) = model {
+                if !crate::render::store::model_is_shared_process_owner(shared)
+                    && !self.retained_scene_models().take(index).any(|previous| {
+                        matches!(previous, SceneModel::Shared(previous) if std::sync::Arc::ptr_eq(previous, shared))
+                    })
+                {
+                    models += shared.retained_bytes() + 2 * std::mem::size_of::<usize>();
+                }
+            }
+        }
+        misc += self
+            .tile_models
+            .iter()
+            .chain(&self.linked_models)
+            .flatten()
+            .count()
+            * std::mem::size_of::<TileModels>();
+        (models, misc)
+    }
+
     pub fn new() -> Self {
+        let head_misc = RenderBudget::current_resource(RenderResource::HeadMisc);
+        let scoped = head_misc.is_some();
         RenderWorld {
             camera_sin_x: 0,
             camera_cos_x: 0,
@@ -494,7 +621,11 @@ impl RenderWorld {
             cx: 0,
             cy: 0,
             cz: 0,
-            vis_backing: vec![false; 8 * 32 * VIS_ROW_SIZE],
+            vis_backing: if scoped {
+                Vec::new()
+            } else {
+                vec![false; 8 * 32 * VIS_ROW_SIZE]
+            },
             vis_backing_dirty: None,
             x_clip: 0,
             y_clip: 0,
@@ -503,9 +634,17 @@ impl RenderWorld {
             x_orig: 0,
             y_orig: 0,
             num_active_occluders: 0,
-            active_occluders: vec![None; MAX_ACTIVE_OCCLUDERS],
+            active_occluders: if scoped {
+                Vec::new()
+            } else {
+                vec![None; MAX_ACTIVE_OCCLUDERS]
+            },
             occlusion_cycle: Vec::new(),
-            sprite_buffer: vec![None; MAX_SPRITE_BUFFER],
+            sprite_buffer: if scoped {
+                Vec::new()
+            } else {
+                vec![None; MAX_SPRITE_BUFFER]
+            },
             ground_draw_vertex_x: [0; 6],
             ground_draw_vertex_y: [0; 6],
             ground_draw_texture_vertex_x: [0; 6],
@@ -513,13 +652,107 @@ impl RenderWorld {
             ground_draw_texture_vertex_z: [0; 6],
             tile_models: Vec::new(),
             linked_models: Vec::new(),
+            tile_model_charge: None,
             sprite_models: Vec::new(),
             sprite_stamps: Vec::new(),
             share_tic: 0,
             share_map: Vec::new(),
             share_map2: Vec::new(),
             last_build_generation: 0,
+            head_misc,
+            storage_charges: WorldStorageCharges::default(),
         }
+    }
+
+    fn prepare_fixed_buffers(&mut self) -> Result<(), RenderLimit> {
+        self.bind_head_budget()?;
+        let visibility = 8 * 32 * VIS_ROW_SIZE;
+        let additional = visibility.saturating_sub(self.vis_backing.len());
+        reserve_vec(
+            &mut self.vis_backing,
+            additional,
+            &mut self.storage_charges.visibility,
+            self.head_misc.as_ref(),
+        )?;
+        self.vis_backing.resize(visibility, false);
+        let additional = MAX_ACTIVE_OCCLUDERS.saturating_sub(self.active_occluders.len());
+        reserve_vec(
+            &mut self.active_occluders,
+            additional,
+            &mut self.storage_charges.occluders,
+            self.head_misc.as_ref(),
+        )?;
+        self.active_occluders.resize(MAX_ACTIVE_OCCLUDERS, None);
+        let additional = MAX_SPRITE_BUFFER.saturating_sub(self.sprite_buffer.len());
+        reserve_vec(
+            &mut self.sprite_buffer,
+            additional,
+            &mut self.storage_charges.sprite_buffer,
+            self.head_misc.as_ref(),
+        )?;
+        self.sprite_buffer.resize(MAX_SPRITE_BUFFER, None);
+        Ok(())
+    }
+
+    pub(crate) fn materialize_overlay(&mut self, world: &mut World) -> Result<(), RenderLimit> {
+        self.bind_head_budget()?;
+        if let Some(budget) = self.head_misc.as_ref() {
+            let bytes = world
+                .overlay_heap_allocations(true)
+                .checked_mul(std::mem::size_of::<crate::dash3d::Ground>())
+                .ok_or_else(|| {
+                    RenderLimit::new(RenderResource::HeadMisc, usize::MAX, budget.maximum())
+                })?;
+            match self.storage_charges.overlays.as_mut() {
+                Some(charge) => charge.resize(bytes)?,
+                None => self.storage_charges.overlays = Some(budget.reserve(bytes)?),
+            }
+        }
+        world.materialize_overlay();
+        world.overlay_pending = false;
+        Ok(())
+    }
+
+    pub(crate) fn prepare_dynamic_storage(&mut self, world: &mut World) -> Result<(), RenderLimit> {
+        self.bind_head_budget()?;
+        let Some(budget) = self.head_misc.as_ref() else {
+            return Ok(());
+        };
+        if world.dynamic_count as usize >= crate::core::world::MAX_DYNAMIC_SPRITES {
+            return Err(RenderLimit::new(
+                RenderResource::HeadMisc,
+                (world.dynamic_count as usize + 1) * std::mem::size_of::<Option<usize>>(),
+                crate::core::world::MAX_DYNAMIC_SPRITES * std::mem::size_of::<Option<usize>>(),
+            ));
+        }
+        let additional =
+            crate::core::world::MAX_DYNAMIC_SPRITES.saturating_sub(world.dynamic_sprites.len());
+        reserve_vec(
+            &mut world.dynamic_sprites,
+            additional,
+            &mut self.storage_charges.dynamic_indices,
+            Some(budget),
+        )?;
+        world
+            .dynamic_sprites
+            .resize(crate::core::world::MAX_DYNAMIC_SPRITES, None);
+        // Cleanup of every admitted sprite must be allocation-free, including
+        // the typed-error path that removes an interrupted frame's sprites.
+        reserve_vec(
+            &mut world.free_dynamic_sprites,
+            world.dynamic_count as usize + 1,
+            &mut self.storage_charges.dynamic_free,
+            Some(budget),
+        )?;
+        if world.free_dynamic_sprites.is_empty() {
+            reserve_vec(
+                &mut world.sprites,
+                1,
+                &mut self.storage_charges.sprite_arena,
+                Some(budget),
+            )?;
+        }
+        Ok(())
     }
 
     /// `render2DGround(level, x, z, dst, offset, step)` from World.ts
@@ -633,7 +866,8 @@ impl RenderWorld {
         frustum_end: i32,
         viewport_width: i32,
         viewport_height: i32,
-    ) {
+    ) -> Result<(), RenderLimit> {
+        self.prepare_fixed_buffers()?;
         self.x_clip = 0;
         self.y_clip = 0;
         self.x_clip2 = viewport_width;
@@ -643,6 +877,11 @@ impl RenderWorld {
 
         // scratch[9][32][53][53]: the ±26-tile sample grid with a 1-tile
         // margin so the merge pass can read its 3×3 neighbourhood.
+        let _scratch_charge = self
+            .head_misc
+            .as_ref()
+            .map(|budget| budget.reserve(9 * 32 * 53 * 53))
+            .transpose()?;
         let mut scratch = vec![false; 9 * 32 * 53 * 53];
         for pitch in (128..=384).step_by(32) {
             self.camera_sin_x = Pix3D::sin_table()[pitch as usize];
@@ -708,6 +947,7 @@ impl RenderWorld {
                 }
             }
         }
+        Ok(())
     }
 
     /// `World.testPoint` from client-ts (931): project a scene point into
@@ -798,31 +1038,204 @@ impl RenderWorld {
         }
     }
 
-    fn grow_tile_models(&mut self, index: usize) {
-        while self.tile_models.len() <= index {
-            self.tile_models.push(None);
-        }
+    fn grow_tile_models(&mut self, index: usize) -> Result<(), RenderLimit> {
+        self.bind_head_budget()?;
+        let additional = index
+            .saturating_add(1)
+            .saturating_sub(self.tile_models.len());
+        reserve_vec(
+            &mut self.tile_models,
+            additional,
+            &mut self.storage_charges.tiles,
+            self.head_misc.as_ref(),
+        )?;
+        self.tile_models
+            .resize_with(self.tile_models.len().max(index + 1), || None);
+        Ok(())
     }
 
-    fn grow_linked_models(&mut self, index: usize) {
-        while self.linked_models.len() <= index {
-            self.linked_models.push(None);
-        }
+    fn grow_linked_models(&mut self, index: usize) -> Result<(), RenderLimit> {
+        self.bind_head_budget()?;
+        let additional = index
+            .saturating_add(1)
+            .saturating_sub(self.linked_models.len());
+        reserve_vec(
+            &mut self.linked_models,
+            additional,
+            &mut self.storage_charges.linked,
+            self.head_misc.as_ref(),
+        )?;
+        self.linked_models
+            .resize_with(self.linked_models.len().max(index + 1), || None);
+        Ok(())
     }
 
-    fn grow_sprite_arrays(&mut self, index: usize) {
-        while self.sprite_models.len() <= index {
-            self.sprite_models.push(None);
-        }
-        while self.sprite_stamps.len() <= index {
-            self.sprite_stamps.push(i32::MIN);
-        }
+    fn grow_sprite_arrays(&mut self, index: usize) -> Result<(), RenderLimit> {
+        self.bind_head_budget()?;
+        let additional = index
+            .saturating_add(1)
+            .saturating_sub(self.sprite_models.len());
+        reserve_vec(
+            &mut self.sprite_models,
+            additional,
+            &mut self.storage_charges.sprite_models,
+            self.head_misc.as_ref(),
+        )?;
+        let additional = index
+            .saturating_add(1)
+            .saturating_sub(self.sprite_stamps.len());
+        reserve_vec(
+            &mut self.sprite_stamps,
+            additional,
+            &mut self.storage_charges.sprite_stamps,
+            self.head_misc.as_ref(),
+        )?;
+        self.sprite_models
+            .resize_with(self.sprite_models.len().max(index + 1), || None);
+        self.sprite_stamps
+            .resize(self.sprite_stamps.len().max(index + 1), i32::MIN);
+        Ok(())
     }
 
-    fn slot(&mut self, world: &World, level: i32, x: i32, z: i32) -> &mut TileModels {
+    fn slot(
+        &mut self,
+        world: &World,
+        level: i32,
+        x: i32,
+        z: i32,
+    ) -> Result<&mut TileModels, RenderLimit> {
         let index = self.tile_index(world, level, x, z);
-        self.grow_tile_models(index);
-        self.tile_models[index].get_or_insert_with(Default::default)
+        self.grow_tile_models(index)?;
+        if self.tile_models[index].is_none() {
+            let tile = self.new_tile_model_box()?;
+            self.tile_models[index] = Some(tile);
+        }
+        Ok(self.tile_models[index]
+            .as_deref_mut()
+            .expect("initialized tile slot"))
+    }
+
+    fn new_tile_model_box(&mut self) -> Result<Box<TileModels>, RenderLimit> {
+        let charge = self
+            .head_misc
+            .as_ref()
+            .map(|budget| budget.reserve(std::mem::size_of::<TileModels>()))
+            .transpose()?;
+        let tile = Box::new(TileModels::default());
+        if let Some(charge) = charge {
+            self.merge_tile_model_charge(charge);
+        }
+        Ok(tile)
+    }
+
+    fn merge_tile_model_charge(&mut self, charge: BudgetCharge) {
+        if let Some(existing) = self.tile_model_charge.as_mut() {
+            existing.absorb(charge);
+        } else {
+            self.tile_model_charge = Some(charge);
+        }
+    }
+
+    fn bind_head_budget(&mut self) -> Result<(), RenderLimit> {
+        if self.head_misc.is_some() {
+            return Ok(());
+        }
+        let Some(budget) = RenderBudget::current_resource(RenderResource::HeadMisc) else {
+            return Ok(());
+        };
+        let boxes = self
+            .tile_models
+            .iter()
+            .chain(&self.linked_models)
+            .flatten()
+            .count();
+        if boxes != 0 {
+            let bytes = boxes
+                .checked_mul(std::mem::size_of::<TileModels>())
+                .ok_or_else(|| {
+                    RenderLimit::new(RenderResource::HeadMisc, usize::MAX, budget.maximum())
+                })?;
+            match self.tile_model_charge.as_mut() {
+                Some(charge) => charge.resize(bytes)?,
+                None => self.tile_model_charge = Some(budget.reserve(bytes)?),
+            }
+        }
+        self.head_misc = Some(budget);
+        Ok(())
+    }
+
+    fn clear_tile_models(&mut self) {
+        self.tile_models.clear();
+        self.linked_models.clear();
+        self.tile_model_charge = None;
+    }
+
+    fn take_tile_model_box(&mut self, index: usize, linked: bool) -> DetachedTileModels {
+        let present = if linked {
+            self.linked_models
+                .get(index)
+                .is_some_and(|slot| slot.is_some())
+        } else {
+            self.tile_models
+                .get(index)
+                .is_some_and(|slot| slot.is_some())
+        };
+        if !present {
+            return DetachedTileModels::empty();
+        }
+        let charge = self
+            .tile_model_charge
+            .as_mut()
+            .map(|charge| charge.split(std::mem::size_of::<TileModels>()));
+        let tile = if linked {
+            self.linked_models.get_mut(index).and_then(Option::take)
+        } else {
+            self.tile_models.get_mut(index).and_then(Option::take)
+        };
+        match tile {
+            Some(tile) => DetachedTileModels {
+                tile: Some(tile),
+                charge,
+            },
+            None => {
+                if let Some(charge) = charge {
+                    self.merge_tile_model_charge(charge);
+                }
+                DetachedTileModels::empty()
+            }
+        }
+    }
+
+    fn restore_tile_model_box(
+        &mut self,
+        index: usize,
+        linked: bool,
+        mut detached: DetachedTileModels,
+    ) {
+        let Some(tile) = detached.tile.take() else {
+            return;
+        };
+        if let Some(charge) = detached.charge.take() {
+            self.merge_tile_model_charge(charge);
+        }
+        let slot = if linked {
+            &mut self.linked_models[index]
+        } else {
+            &mut self.tile_models[index]
+        };
+        debug_assert!(slot.is_none());
+        *slot = Some(tile);
+    }
+
+    fn linked_slot(&mut self, index: usize) -> Result<&mut TileModels, RenderLimit> {
+        self.grow_linked_models(index)?;
+        if self.linked_models[index].is_none() {
+            let tile = self.new_tile_model_box()?;
+            self.linked_models[index] = Some(tile);
+        }
+        Ok(self.linked_models[index]
+            .as_deref_mut()
+            .expect("initialized linked tile slot"))
     }
 
     fn loc_at(cache: &Cache, id: i32) -> Option<&crate::config::LocType> {
@@ -847,32 +1260,44 @@ impl RenderWorld {
         h_ne: i32,
         h_nw: i32,
         loop_cycle: i32,
-    ) -> Option<SceneModel> {
-        let loc = loc?;
-        if loc.anim == -1 && !cache.loc_has_morph_377(loc_id as usize) {
-            let model = loc.get_model_shared(cache, shape, angle, h_sw, h_se, h_ne, h_nw, -1);
-            if crate::render_debug_enabled() {
-                if let Some(m) = &model {
-                    if let (Some(rt), Some(fc)) = (&m.face_render_type, &m.face_colour) {
-                        let mut textured = Vec::new();
-                        for (f, &t) in rt.iter().enumerate() {
-                            if t & 0x3 == 2 || t & 0x3 == 3 {
-                                textured.push((t & 0x3, fc.get(f).copied().unwrap_or(-1)));
-                            }
+    ) -> Result<Option<SceneModel>, RenderLimit> {
+        Ok({
+            let Some(loc) = loc else {
+                return Ok(None);
+            };
+            if loc.anim == -1 && !cache.loc_has_morph(loc_id as usize) {
+                let model = if let Some(budget) =
+                    RenderBudget::current_resource(RenderResource::HeadModels)
+                {
+                    loc.try_get_model_shared_for_render(
+                        cache, shape, angle, h_sw, h_se, h_ne, h_nw, -1, &budget,
+                    )?
+                } else {
+                    loc.get_model_shared(cache, shape, angle, h_sw, h_se, h_ne, h_nw, -1)
+                };
+                if crate::render_debug_enabled() {
+                    if let Some(m) = &model {
+                        if let (Some(rt), Some(fc)) = (&m.face_render_type, &m.face_colour) {
+                            let textured = DebugList(
+                                rt.iter()
+                                    .enumerate()
+                                    .filter(|&(_, &t)| (t & 0x3 == 2) || (t & 0x3 == 3))
+                                    .map(|(f, &t)| (t & 0x3, fc.get(f).copied().unwrap_or(-1))),
+                            );
+                            eprintln!(
+                                "[render] loc {loc_id} ({}) sharelight={} model textured={:?}",
+                                loc.name, loc.sharelight, textured
+                            );
                         }
-                        eprintln!(
-                            "[render] loc {loc_id} ({}) sharelight={} model textured={:?}",
-                            loc.name, loc.sharelight, textured
-                        );
                     }
                 }
+                model.map(SceneModel::Shared)
+            } else {
+                Some(SceneModel::LocAnim(ClientLocAnim::new(
+                    cache, loc_id, shape, angle, h_sw, h_se, h_ne, h_nw, loc.anim, true, loop_cycle,
+                )))
             }
-            model.map(SceneModel::Shared)
-        } else {
-            Some(SceneModel::LocAnim(ClientLocAnim::new(
-                cache, loc_id, shape, angle, h_sw, h_se, h_ne, h_nw, loc.anim, true, loop_cycle,
-            )))
-        }
+        })
     }
 
     /// Resolve (and cache) every model the sim tile's typecodes decode to.
@@ -885,11 +1310,12 @@ impl RenderWorld {
         level: i32,
         x: i32,
         z: i32,
-    ) {
+    ) -> Result<(), RenderLimit> {
         for layer in [LocLayer::WALL, LocLayer::WALL_DECOR, LocLayer::GROUND_DECOR] {
-            self.ensure_loc_resolved(world, cache, loop_cycle, level, x, z, layer);
+            self.ensure_loc_resolved(world, cache, loop_cycle, level, x, z, layer)?;
         }
-        self.ensure_objs_resolved(world, level, x, z);
+        self.ensure_objs_resolved(world, level, x, z)?;
+        Ok(())
     }
 
     /// Refresh only the requested loc layer, retaining its neighbours' light.
@@ -902,25 +1328,36 @@ impl RenderWorld {
         x: i32,
         z: i32,
         layer: i32,
-    ) {
+    ) -> Result<(), RenderLimit> {
         let stamp = world.loc_model_stamp(level, x, z, layer);
-        let slot = self.slot(world, level, x, z);
+        let slot = self.slot(world, level, x, z)?;
         let old = match layer {
-            LocLayer::WALL => &mut slot.wall_model_stamp,
-            LocLayer::WALL_DECOR => &mut slot.decor_model_stamp,
-            LocLayer::GROUND_DECOR => &mut slot.gd_model_stamp,
+            LocLayer::WALL => slot.wall_model_stamp,
+            LocLayer::WALL_DECOR => slot.decor_model_stamp,
+            LocLayer::GROUND_DECOR => slot.gd_model_stamp,
             _ => unreachable!("scene sprites resolve separately"),
         };
-        if *old == stamp {
-            return;
+        if old == stamp {
+            return Ok(());
         }
-        *old = stamp;
         match layer {
-            LocLayer::WALL => self.resolve_wall_models(world, cache, loop_cycle, level, x, z),
-            LocLayer::WALL_DECOR => self.resolve_decor_model(world, cache, loop_cycle, level, x, z),
-            LocLayer::GROUND_DECOR => self.resolve_gd_model(world, cache, loop_cycle, level, x, z),
+            LocLayer::WALL => self.resolve_wall_models(world, cache, loop_cycle, level, x, z)?,
+            LocLayer::WALL_DECOR => {
+                self.resolve_decor_model(world, cache, loop_cycle, level, x, z)?
+            }
+            LocLayer::GROUND_DECOR => {
+                self.resolve_gd_model(world, cache, loop_cycle, level, x, z)?
+            }
             _ => unreachable!("scene sprites resolve separately"),
         }
+        let slot = self.slot(world, level, x, z)?;
+        match layer {
+            LocLayer::WALL => slot.wall_model_stamp = stamp,
+            LocLayer::WALL_DECOR => slot.decor_model_stamp = stamp,
+            LocLayer::GROUND_DECOR => slot.gd_model_stamp = stamp,
+            _ => unreachable!("scene sprites resolve separately"),
+        }
+        Ok(())
     }
 
     fn resolve_wall_models(
@@ -931,26 +1368,23 @@ impl RenderWorld {
         level: i32,
         x: i32,
         z: i32,
-    ) {
+    ) -> Result<(), RenderLimit> {
         let Some(wall) = tile_at(&world.squares, level, x, z).and_then(|t| t.wall.as_deref())
         else {
-            let slot = self.slot(world, level, x, z);
+            let slot = self.slot(world, level, x, z)?;
             slot.wall_model1 = None;
             slot.wall_model2 = None;
             slot.wall_model_key = None;
-            return;
+            return Ok(());
         };
         let loc_id = (wall.typecode >> 14) & 0x7fff;
         let info = wall.typecode2 & 0xff;
         let angle = info >> 6;
         let shape = info & 0x1f;
         let (h_sw, h_se, h_ne, h_nw) = (wall.h_sw, wall.h_se, wall.h_ne, wall.h_nw);
-        let wall_key = (wall.typecode, wall.typecode2, wall.model2_state_377());
-        let cached_model2 = if cache.revision_377.is_some()
-            && wall.anim_seq != -1
-            && wall.anim_shape != LocShape::WALL_L
-        {
-            let slot = self.slot(world, level, x, z);
+        let wall_key = (wall.typecode, wall.typecode2, wall.model2_state());
+        let cached_model2 = if wall.anim_seq != -1 && wall.anim_shape != LocShape::WALL_L {
+            let slot = self.slot(world, level, x, z)?;
             if slot.wall_model_key == Some(wall_key) {
                 slot.wall_model2.take()
             } else {
@@ -963,27 +1397,23 @@ impl RenderWorld {
         let (model1, model2) = if wall.anim_seq != -1 {
             // The number of models uses the packet shape, not placement shape.
             if wall.anim_shape == LocShape::WALL_L {
-                let model2 = if cache.revision_377.is_some() {
-                    wall.wall_model2_377.and_then(|state| {
-                        state.sequence.map(|sequence| {
-                            SceneModel::LocAnim(ClientLocAnim::new(
-                                cache,
-                                loc_id,
-                                2,
-                                state.angle,
-                                state.h_sw,
-                                state.h_se,
-                                state.h_ne,
-                                state.h_nw,
-                                sequence,
-                                false,
-                                state.start_cycle,
-                            ))
-                        })
+                let model2 = wall.wall_model2_state.and_then(|state| {
+                    state.sequence.map(|sequence| {
+                        SceneModel::LocAnim(ClientLocAnim::new(
+                            cache,
+                            loc_id,
+                            2,
+                            state.angle,
+                            state.h_sw,
+                            state.h_se,
+                            state.h_ne,
+                            state.h_nw,
+                            sequence,
+                            false,
+                            state.start_cycle,
+                        ))
                     })
-                } else {
-                    None
-                };
+                });
                 (
                     Some(SceneModel::LocAnim(ClientLocAnim::new(
                         cache,
@@ -1015,8 +1445,9 @@ impl RenderWorld {
                     })),
                 )
             } else {
-                let model2 = if cache.revision_377.is_some() {
-                    cached_model2.or_else(|| match wall.wall_model2_377 {
+                let model2 = match cached_model2 {
+                    Some(model) => Some(model),
+                    None => match wall.wall_model2_state {
                         Some(state) => match state.sequence {
                             Some(sequence) => Some(SceneModel::LocAnim(ClientLocAnim::new(
                                 cache,
@@ -1042,7 +1473,7 @@ impl RenderWorld {
                                 state.h_ne,
                                 state.h_nw,
                                 loop_cycle,
-                            ),
+                            )?,
                         },
                         None if shape == LocShape::WALL_L => Self::decode_loc_model(
                             loc_id,
@@ -1055,11 +1486,9 @@ impl RenderWorld {
                             h_ne,
                             h_nw,
                             loop_cycle,
-                        ),
+                        )?,
                         None => None,
-                    })
-                } else {
-                    None
+                    },
                 };
                 (
                     Some(SceneModel::LocAnim(ClientLocAnim::new(
@@ -1095,10 +1524,10 @@ impl RenderWorld {
                             h_ne,
                             h_nw,
                             loop_cycle,
-                        ),
+                        )?,
                         Self::decode_loc_model(
                             loc_id, loc, cache, 2, offset, h_sw, h_se, h_ne, h_nw, loop_cycle,
-                        ),
+                        )?,
                     )
                 }
                 LocShape::WALL_STRAIGHT
@@ -1106,17 +1535,18 @@ impl RenderWorld {
                 | LocShape::WALL_SQUARE_CORNER => (
                     Self::decode_loc_model(
                         loc_id, loc, cache, shape, angle, h_sw, h_se, h_ne, h_nw, loop_cycle,
-                    ),
+                    )?,
                     None,
                 ),
                 _ => (None, None),
             }
         };
 
-        let slot = self.slot(world, level, x, z);
+        let slot = self.slot(world, level, x, z)?;
         slot.wall_model1 = model1;
         slot.wall_model2 = model2;
         slot.wall_model_key = Some(wall_key);
+        Ok(())
     }
 
     fn resolve_decor_model(
@@ -1127,11 +1557,11 @@ impl RenderWorld {
         level: i32,
         x: i32,
         z: i32,
-    ) {
+    ) -> Result<(), RenderLimit> {
         let Some(decor) = tile_at(&world.squares, level, x, z).and_then(|t| t.decor.as_deref())
         else {
-            self.slot(world, level, x, z).decor_model = None;
-            return;
+            self.slot(world, level, x, z)?.decor_model = None;
+            return Ok(());
         };
         let loc_id = (decor.typecode >> 14) & 0x7fff;
         let model = if decor.anim_seq != -1 {
@@ -1155,9 +1585,10 @@ impl RenderWorld {
             Self::decode_loc_model(
                 loc_id, loc, cache, 4, 0, decor.h_sw, decor.h_se, decor.h_ne, decor.h_nw,
                 loop_cycle,
-            )
+            )?
         };
-        self.slot(world, level, x, z).decor_model = model;
+        self.slot(world, level, x, z)?.decor_model = model;
+        Ok(())
     }
 
     fn resolve_gd_model(
@@ -1168,11 +1599,11 @@ impl RenderWorld {
         level: i32,
         x: i32,
         z: i32,
-    ) {
+    ) -> Result<(), RenderLimit> {
         let Some(gd) = tile_at(&world.squares, level, x, z).and_then(|t| t.ground_decor.as_deref())
         else {
-            self.slot(world, level, x, z).gd_model = None;
-            return;
+            self.slot(world, level, x, z)?.gd_model = None;
+            return Ok(());
         };
         let loc_id = (gd.typecode >> 14) & 0x7fff;
         let info = gd.typecode2 & 0xff;
@@ -1192,8 +1623,10 @@ impl RenderWorld {
                 loop_cycle,
             )))
         } else if let Some(loc) = Self::loc_at(cache, loc_id) {
-            if loc.anim == -1 && !cache.loc_has_morph_377(loc_id as usize) {
-                loc.get_model_shared(
+            if loc.anim == -1 && !cache.loc_has_morph(loc_id as usize) {
+                Self::decode_loc_model(
+                    loc_id,
+                    Some(loc),
                     cache,
                     LocShape::GROUND_DECOR,
                     angle,
@@ -1201,22 +1634,15 @@ impl RenderWorld {
                     gd.h_se,
                     gd.h_ne,
                     gd.h_nw,
-                    -1,
-                )
-                .map(SceneModel::Shared)
+                    loop_cycle,
+                )?
             } else {
-                // The legacy port passes shape as angle here; Java 377
-                // uses the placement angle for dynamic ground decor.
-                let anim_angle = if cache.revision_377.is_some() {
-                    angle
-                } else {
-                    LocShape::GROUND_DECOR
-                };
+                // Java passes the placement angle for animated ground decor.
                 Some(SceneModel::LocAnim(ClientLocAnim::new(
                     cache,
                     loc_id,
                     LocShape::GROUND_DECOR,
-                    anim_angle,
+                    angle,
                     gd.h_sw,
                     gd.h_se,
                     gd.h_ne,
@@ -1229,16 +1655,23 @@ impl RenderWorld {
         } else {
             None
         };
-        self.slot(world, level, x, z).gd_model = model;
+        self.slot(world, level, x, z)?.gd_model = model;
+        Ok(())
     }
 
     /// Materialise the ground-object stack's `ClientObj` models from the
     /// `(id, count)` descriptors `showObject` stored on the sim tile.
-    fn ensure_objs_resolved(&mut self, world: &World, level: i32, x: i32, z: i32) {
+    fn ensure_objs_resolved(
+        &mut self,
+        world: &World,
+        level: i32,
+        x: i32,
+        z: i32,
+    ) -> Result<(), RenderLimit> {
         let tile = tile_at(&world.squares, level, x, z);
         let stamp = tile.map_or(0, |t| t.obj_model_stamp);
-        if self.slot(world, level, x, z).obj_model_stamp == stamp {
-            return;
+        if self.slot(world, level, x, z)?.obj_model_stamp == stamp {
+            return Ok(());
         }
         let go = tile.and_then(|t| t.ground_object.as_deref());
         let bottom = go
@@ -1250,22 +1683,29 @@ impl RenderWorld {
         let top = go
             .and_then(|go| go.top)
             .map(|(id, count)| SceneModel::Obj(ClientObj::new(id, count)));
-        let slot = self.slot(world, level, x, z);
+        let slot = self.slot(world, level, x, z)?;
         slot.obj_bottom = bottom;
         slot.obj_middle = middle;
         slot.obj_top = top;
         slot.obj_model_stamp = stamp;
+        Ok(())
     }
 
-    fn resolve_sprite(&mut self, world: &World, cache: &Cache, loop_cycle: i32, index: usize) {
+    fn resolve_sprite(
+        &mut self,
+        world: &World,
+        cache: &Cache,
+        loop_cycle: i32,
+        index: usize,
+    ) -> Result<(), RenderLimit> {
         // Only scene sprites (bit 30) decode from a loc typecode; dynamic
         // sprites (players/npcs/projectiles/spot-anims) get their models
         // attached by the entity passes in `render/draw.rs`.
         let Some(sprite) = world.sprites.get(index).and_then(|s| s.as_ref()) else {
-            return;
+            return Ok(());
         };
         if (sprite.typecode >> 29) & 0x3 != 2 {
-            return;
+            return Ok(());
         }
         let loc_id = (sprite.typecode >> 14) & 0x7fff;
         if crate::render_debug_enabled() {
@@ -1310,14 +1750,15 @@ impl RenderWorld {
                 sprite.h_ne,
                 sprite.h_nw,
                 loop_cycle,
-            )
+            )?
         };
-        self.grow_sprite_arrays(index);
+        self.grow_sprite_arrays(index)?;
         self.sprite_models[index] = model;
         if self.sprite_stamps.len() <= index {
             self.sprite_stamps.resize(index + 1, i32::MIN);
         }
         self.sprite_stamps[index] = sprite.model_stamp;
+        Ok(())
     }
 
     fn resolve_linked_wall(
@@ -1328,12 +1769,12 @@ impl RenderWorld {
         level: i32,
         x: i32,
         z: i32,
-    ) {
+    ) -> Result<(), RenderLimit> {
         let Some(wall) = tile_at(&world.squares, level, x, z)
             .and_then(|t| t.linked_square.as_ref())
             .and_then(|ls| ls.wall.as_deref())
         else {
-            return;
+            return Ok(());
         };
         let loc_id = (wall.typecode >> 14) & 0x7fff;
         let info = wall.typecode2 & 0xff;
@@ -1356,10 +1797,10 @@ impl RenderWorld {
                         h_ne,
                         h_nw,
                         loop_cycle,
-                    ),
+                    )?,
                     Self::decode_loc_model(
                         loc_id, loc, cache, 2, offset, h_sw, h_se, h_ne, h_nw, loop_cycle,
-                    ),
+                    )?,
                 )
             }
             LocShape::WALL_STRAIGHT
@@ -1367,17 +1808,18 @@ impl RenderWorld {
             | LocShape::WALL_SQUARE_CORNER => (
                 Self::decode_loc_model(
                     loc_id, loc, cache, shape, angle, h_sw, h_se, h_ne, h_nw, loop_cycle,
-                ),
+                )?,
                 None,
             ),
             _ => (None, None),
         };
         let index = self.tile_index(world, level, x, z);
-        self.grow_linked_models(index);
-        let slot = self.linked_models[index].get_or_insert_with(Default::default);
+        self.grow_linked_models(index)?;
+        let slot = self.linked_slot(index)?;
         slot.wall_model_stamp = 0;
         slot.wall_model1 = model1;
         slot.wall_model2 = model2;
+        Ok(())
     }
 
     /// The resolved wall models of a tile (resolving from the sim typecodes
@@ -1390,10 +1832,12 @@ impl RenderWorld {
         level: i32,
         x: i32,
         z: i32,
-    ) -> (&mut Option<SceneModel>, &mut Option<SceneModel>) {
-        self.ensure_loc_resolved(world, cache, loop_cycle, level, x, z, LocLayer::WALL);
-        let slot = self.slot(world, level, x, z);
-        (&mut slot.wall_model1, &mut slot.wall_model2)
+    ) -> Result<(&mut Option<SceneModel>, &mut Option<SceneModel>), RenderLimit> {
+        Ok({
+            self.ensure_loc_resolved(world, cache, loop_cycle, level, x, z, LocLayer::WALL)?;
+            let slot = self.slot(world, level, x, z)?;
+            (&mut slot.wall_model1, &mut slot.wall_model2)
+        })
     }
 
     fn decor_model_mut(
@@ -1404,9 +1848,11 @@ impl RenderWorld {
         level: i32,
         x: i32,
         z: i32,
-    ) -> &mut Option<SceneModel> {
-        self.ensure_loc_resolved(world, cache, loop_cycle, level, x, z, LocLayer::WALL_DECOR);
-        &mut self.slot(world, level, x, z).decor_model
+    ) -> Result<&mut Option<SceneModel>, RenderLimit> {
+        Ok({
+            self.ensure_loc_resolved(world, cache, loop_cycle, level, x, z, LocLayer::WALL_DECOR)?;
+            &mut self.slot(world, level, x, z)?.decor_model
+        })
     }
 
     fn gd_model_mut(
@@ -1417,17 +1863,19 @@ impl RenderWorld {
         level: i32,
         x: i32,
         z: i32,
-    ) -> &mut Option<SceneModel> {
-        self.ensure_loc_resolved(
-            world,
-            cache,
-            loop_cycle,
-            level,
-            x,
-            z,
-            LocLayer::GROUND_DECOR,
-        );
-        &mut self.slot(world, level, x, z).gd_model
+    ) -> Result<&mut Option<SceneModel>, RenderLimit> {
+        Ok({
+            self.ensure_loc_resolved(
+                world,
+                cache,
+                loop_cycle,
+                level,
+                x,
+                z,
+                LocLayer::GROUND_DECOR,
+            )?;
+            &mut self.slot(world, level, x, z)?.gd_model
+        })
     }
 
     /// The live loc model at scene tile (`tile_x`, `tile_z`) whose loc id
@@ -1448,7 +1896,7 @@ impl RenderWorld {
         tile_x: i32,
         tile_z: i32,
         loc_id: i32,
-    ) -> Option<(i32, i32, i32, i32, Model)> {
+    ) -> Result<Option<PlacedLocModel>, RenderLimit> {
         self.loc_model_at_with_varps(world, cache, loop_cycle, &[], level, tile_x, tile_z, loc_id)
     }
 
@@ -1463,15 +1911,19 @@ impl RenderWorld {
         tile_x: i32,
         tile_z: i32,
         loc_id: i32,
-    ) -> Option<(i32, i32, i32, i32, Model)> {
-        let tile = tile_at(&world.squares, level, tile_x, tile_z)?;
+    ) -> Result<Option<PlacedLocModel>, RenderLimit> {
+        let Some(tile) = tile_at(&world.squares, level, tile_x, tile_z) else {
+            return Ok(None);
+        };
         if let Some(wall) = tile.wall.as_deref() {
             if (wall.typecode >> 14) & 0x7fff == loc_id {
                 let (model1, model2) =
-                    self.wall_models_mut(world, cache, loop_cycle, level, tile_x, tile_z);
+                    self.wall_models_mut(world, cache, loop_cycle, level, tile_x, tile_z)?;
                 for model in [model1, model2].into_iter().flatten() {
-                    if let Some(model) = model.get_temp_model_with_varps(cache, loop_cycle, varps) {
-                        return Some((wall.x, wall.y, wall.z, 0, model));
+                    if let Some(model) =
+                        model.try_get_temp_model_for_render(cache, loop_cycle, varps)?
+                    {
+                        return Ok(Some((wall.x, wall.y, wall.z, 0, model)));
                     }
                 }
             }
@@ -1479,11 +1931,13 @@ impl RenderWorld {
         if let Some(decor) = tile.decor.as_deref() {
             if (decor.typecode >> 14) & 0x7fff == loc_id {
                 if let Some(model) = self
-                    .decor_model_mut(world, cache, loop_cycle, level, tile_x, tile_z)
+                    .decor_model_mut(world, cache, loop_cycle, level, tile_x, tile_z)?
                     .as_mut()
                 {
-                    if let Some(model) = model.get_temp_model_with_varps(cache, loop_cycle, varps) {
-                        return Some((decor.x, decor.y, decor.z, decor.angle, model));
+                    if let Some(model) =
+                        model.try_get_temp_model_for_render(cache, loop_cycle, varps)?
+                    {
+                        return Ok(Some((decor.x, decor.y, decor.z, decor.angle, model)));
                     }
                 }
             }
@@ -1491,11 +1945,13 @@ impl RenderWorld {
         if let Some(gd) = tile.ground_decor.as_deref() {
             if (gd.typecode >> 14) & 0x7fff == loc_id {
                 if let Some(model) = self
-                    .gd_model_mut(world, cache, loop_cycle, level, tile_x, tile_z)
+                    .gd_model_mut(world, cache, loop_cycle, level, tile_x, tile_z)?
                     .as_mut()
                 {
-                    if let Some(model) = model.get_temp_model_with_varps(cache, loop_cycle, varps) {
-                        return Some((gd.x, gd.y, gd.z, 0, model));
+                    if let Some(model) =
+                        model.try_get_temp_model_for_render(cache, loop_cycle, varps)?
+                    {
+                        return Ok(Some((gd.x, gd.y, gd.z, 0, model)));
                     }
                 }
             }
@@ -1514,15 +1970,17 @@ impl RenderWorld {
             }
             let (sx, sy, sz, yaw) = (sprite.x, sprite.y, sprite.z, sprite.yaw);
             if let Some(model) = self
-                .sprite_model_mut(world, cache, loop_cycle, index)
+                .sprite_model_mut(world, cache, loop_cycle, index)?
                 .as_mut()
             {
-                if let Some(model) = model.get_temp_model_with_varps(cache, loop_cycle, varps) {
-                    return Some((sx, sy, sz, yaw, model));
+                if let Some(model) =
+                    model.try_get_temp_model_for_render(cache, loop_cycle, varps)?
+                {
+                    return Ok(Some((sx, sy, sz, yaw, model)));
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     fn obj_models_mut(
@@ -1531,18 +1989,16 @@ impl RenderWorld {
         level: i32,
         x: i32,
         z: i32,
-    ) -> (
-        &mut Option<SceneModel>,
-        &mut Option<SceneModel>,
-        &mut Option<SceneModel>,
-    ) {
-        self.ensure_objs_resolved(world, level, x, z);
-        let slot = self.slot(world, level, x, z);
-        (
-            &mut slot.obj_bottom,
-            &mut slot.obj_middle,
-            &mut slot.obj_top,
-        )
+    ) -> Result<ObjModelSlots<'_>, RenderLimit> {
+        Ok({
+            self.ensure_objs_resolved(world, level, x, z)?;
+            let slot = self.slot(world, level, x, z)?;
+            (
+                &mut slot.obj_bottom,
+                &mut slot.obj_middle,
+                &mut slot.obj_top,
+            )
+        })
     }
 
     /// The linked square's wall models (resolved once — a linked square is
@@ -1555,17 +2011,19 @@ impl RenderWorld {
         level: i32,
         x: i32,
         z: i32,
-    ) -> (&mut Option<SceneModel>, &mut Option<SceneModel>) {
-        let index = self.tile_index(world, level, x, z);
-        self.grow_linked_models(index);
-        let stale = self.linked_models[index]
-            .as_ref()
-            .is_none_or(|s| s.wall_model_stamp == i32::MIN);
-        if stale {
-            self.resolve_linked_wall(world, cache, loop_cycle, level, x, z);
-        }
-        let slot = self.linked_models[index].get_or_insert_with(Default::default);
-        (&mut slot.wall_model1, &mut slot.wall_model2)
+    ) -> Result<(&mut Option<SceneModel>, &mut Option<SceneModel>), RenderLimit> {
+        Ok({
+            let index = self.tile_index(world, level, x, z);
+            self.grow_linked_models(index)?;
+            let stale = self.linked_models[index]
+                .as_ref()
+                .is_none_or(|s| s.wall_model_stamp == i32::MIN);
+            if stale {
+                self.resolve_linked_wall(world, cache, loop_cycle, level, x, z)?;
+            }
+            let slot = self.linked_slot(index)?;
+            (&mut slot.wall_model1, &mut slot.wall_model2)
+        })
     }
 
     /// The resolved model of a sprite-arena slot (scene sprites decode on
@@ -1576,18 +2034,20 @@ impl RenderWorld {
         cache: &Cache,
         loop_cycle: i32,
         index: usize,
-    ) -> &mut Option<SceneModel> {
-        self.grow_sprite_arrays(index);
-        let stamp = world
-            .sprites
-            .get(index)
-            .and_then(|s| s.as_ref())
-            .map(|s| s.model_stamp)
-            .unwrap_or(i32::MIN);
-        if self.sprite_stamps[index] != stamp {
-            self.resolve_sprite(world, cache, loop_cycle, index);
-        }
-        &mut self.sprite_models[index]
+    ) -> Result<&mut Option<SceneModel>, RenderLimit> {
+        Ok({
+            self.grow_sprite_arrays(index)?;
+            let stamp = world
+                .sprites
+                .get(index)
+                .and_then(|s| s.as_ref())
+                .map(|s| s.model_stamp)
+                .unwrap_or(i32::MIN);
+            if self.sprite_stamps[index] != stamp {
+                self.resolve_sprite(world, cache, loop_cycle, index)?;
+            }
+            &mut self.sprite_models[index]
+        })
     }
 
     /// The ground-object stack offset. The sim used to read it from the
@@ -1604,17 +2064,17 @@ impl RenderWorld {
         level: i32,
         x: i32,
         z: i32,
-    ) -> i32 {
+    ) -> Result<i32, RenderLimit> {
         let mut stack_offset = 0;
         let Some(tile) = tile_at(&world.squares, level, x, z) else {
-            return 0;
+            return Ok(0);
         };
         for i in 0..tile.sprite_count as usize {
             let Some(index) = tile.sprite(i) else {
                 continue;
             };
             if let Some(model) = self
-                .sprite_model_mut(world, cache, loop_cycle, index)
+                .sprite_model_mut(world, cache, loop_cycle, index)?
                 .as_ref()
                 .and_then(|s| s.as_model())
             {
@@ -1623,13 +2083,18 @@ impl RenderWorld {
                 }
             }
         }
-        stack_offset
+        Ok(stack_offset)
     }
 
     /// Attach a sprite model to the render-side arena (the entity passes
     /// and tests use this; scene sprites decode on first draw instead).
-    pub fn set_sprite_model(&mut self, world: &World, index: usize, model: Option<SceneModel>) {
-        self.grow_sprite_arrays(index);
+    pub fn set_sprite_model(
+        &mut self,
+        world: &World,
+        index: usize,
+        model: Option<SceneModel>,
+    ) -> Result<(), RenderLimit> {
+        self.grow_sprite_arrays(index)?;
         let stamp = world
             .sprites
             .get(index)
@@ -1638,6 +2103,7 @@ impl RenderWorld {
             .unwrap_or(i32::MIN);
         self.sprite_stamps[index] = stamp;
         self.sprite_models[index] = model;
+        Ok(())
     }
 
     /// Inject a wall's models on the render side (tests place synthetic
@@ -1650,15 +2116,16 @@ impl RenderWorld {
         z: i32,
         model1: Option<SceneModel>,
         model2: Option<SceneModel>,
-    ) {
+    ) -> Result<(), RenderLimit> {
         let wall_model_key = tile_at(&world.squares, level, x, z)
             .and_then(|tile| tile.wall.as_deref())
-            .map(|wall| (wall.typecode, wall.typecode2, wall.model2_state_377()));
-        let slot = self.slot(world, level, x, z);
+            .map(|wall| (wall.typecode, wall.typecode2, wall.model2_state()));
+        let slot = self.slot(world, level, x, z)?;
         slot.wall_model_stamp = world.loc_model_stamp(level, x, z, LocLayer::WALL);
         slot.wall_model1 = model1;
         slot.wall_model2 = model2;
         slot.wall_model_key = wall_model_key;
+        Ok(())
     }
 
     /// Inject a decor's model on the render side (tests only).
@@ -1669,10 +2136,11 @@ impl RenderWorld {
         x: i32,
         z: i32,
         model: SceneModel,
-    ) {
-        let slot = self.slot(world, level, x, z);
+    ) -> Result<(), RenderLimit> {
+        let slot = self.slot(world, level, x, z)?;
         slot.decor_model_stamp = world.loc_model_stamp(level, x, z, LocLayer::WALL_DECOR);
         slot.decor_model = Some(model);
+        Ok(())
     }
 
     /// Inject a ground-decor's model on the render side (tests only).
@@ -1683,10 +2151,11 @@ impl RenderWorld {
         x: i32,
         z: i32,
         model: Option<SceneModel>,
-    ) {
-        let slot = self.slot(world, level, x, z);
+    ) -> Result<(), RenderLimit> {
+        let slot = self.slot(world, level, x, z)?;
         slot.gd_model_stamp = world.loc_model_stamp(level, x, z, LocLayer::GROUND_DECOR);
         slot.gd_model = model;
+        Ok(())
     }
 
     /// Read accessors (the draw tests assert on the resolved models after
@@ -1699,9 +2168,11 @@ impl RenderWorld {
         level: i32,
         x: i32,
         z: i32,
-    ) -> Option<&SceneModel> {
-        self.ensure_loc_resolved(world, cache, loop_cycle, level, x, z, LocLayer::WALL);
-        self.slot(world, level, x, z).wall_model1.as_ref()
+    ) -> Result<Option<&SceneModel>, RenderLimit> {
+        Ok({
+            self.ensure_loc_resolved(world, cache, loop_cycle, level, x, z, LocLayer::WALL)?;
+            self.slot(world, level, x, z)?.wall_model1.as_ref()
+        })
     }
 
     pub fn wall_model2(
@@ -1712,9 +2183,11 @@ impl RenderWorld {
         level: i32,
         x: i32,
         z: i32,
-    ) -> Option<&SceneModel> {
-        self.ensure_loc_resolved(world, cache, loop_cycle, level, x, z, LocLayer::WALL);
-        self.slot(world, level, x, z).wall_model2.as_ref()
+    ) -> Result<Option<&SceneModel>, RenderLimit> {
+        Ok({
+            self.ensure_loc_resolved(world, cache, loop_cycle, level, x, z, LocLayer::WALL)?;
+            self.slot(world, level, x, z)?.wall_model2.as_ref()
+        })
     }
 
     pub fn gd_model(
@@ -1725,17 +2198,19 @@ impl RenderWorld {
         level: i32,
         x: i32,
         z: i32,
-    ) -> Option<&SceneModel> {
-        self.ensure_loc_resolved(
-            world,
-            cache,
-            loop_cycle,
-            level,
-            x,
-            z,
-            LocLayer::GROUND_DECOR,
-        );
-        self.slot(world, level, x, z).gd_model.as_ref()
+    ) -> Result<Option<&SceneModel>, RenderLimit> {
+        Ok({
+            self.ensure_loc_resolved(
+                world,
+                cache,
+                loop_cycle,
+                level,
+                x,
+                z,
+                LocLayer::GROUND_DECOR,
+            )?;
+            self.slot(world, level, x, z)?.gd_model.as_ref()
+        })
     }
 
     pub fn decor_model(
@@ -1746,9 +2221,11 @@ impl RenderWorld {
         level: i32,
         x: i32,
         z: i32,
-    ) -> Option<&SceneModel> {
-        self.ensure_loc_resolved(world, cache, loop_cycle, level, x, z, LocLayer::WALL_DECOR);
-        self.slot(world, level, x, z).decor_model.as_ref()
+    ) -> Result<Option<&SceneModel>, RenderLimit> {
+        Ok({
+            self.ensure_loc_resolved(world, cache, loop_cycle, level, x, z, LocLayer::WALL_DECOR)?;
+            self.slot(world, level, x, z)?.decor_model.as_ref()
+        })
     }
 
     pub fn sprite_model(
@@ -1757,9 +2234,11 @@ impl RenderWorld {
         cache: &Cache,
         loop_cycle: i32,
         index: usize,
-    ) -> Option<&SceneModel> {
-        self.sprite_model_mut(world, cache, loop_cycle, index)
-            .as_ref()
+    ) -> Result<Option<&SceneModel>, RenderLimit> {
+        Ok({
+            self.sprite_model_mut(world, cache, loop_cycle, index)?
+                .as_ref()
+        })
     }
 
     /// Materialise a sprite's current frame model exactly as the draw path
@@ -1773,13 +2252,15 @@ impl RenderWorld {
         cache: &Cache,
         loop_cycle: i32,
         index: usize,
-    ) -> Option<Model> {
+    ) -> Result<Option<RenderModel>, RenderLimit> {
         match self
-            .sprite_model_mut(world, cache, loop_cycle, index)
-            .as_mut()?
+            .sprite_model_mut(world, cache, loop_cycle, index)?
+            .as_mut()
         {
-            SceneModel::LocAnim(anim) => anim.get_temp_model(cache, loop_cycle),
-            _ => None,
+            Some(model @ SceneModel::LocAnim(_)) => {
+                model.try_get_temp_model_for_render(cache, loop_cycle, &[])
+            }
+            _ => Ok(None),
         }
     }
 
@@ -1798,8 +2279,8 @@ impl RenderWorld {
         light_src_x: i32,
         light_src_y: i32,
         light_src_z: i32,
-    ) {
-        self.run_share_light(world, &Cache::default(), 0);
+    ) -> Result<(), RenderLimit> {
+        self.run_share_light(world, &Cache::default(), 0)?;
         self.apply_share_light(
             world,
             ambient,
@@ -1807,7 +2288,8 @@ impl RenderWorld {
             light_src_x,
             light_src_y,
             light_src_z,
-        );
+        )?;
+        Ok(())
     }
 
     /// Resolve every tile's models and sprites (and the linked-square
@@ -1816,15 +2298,20 @@ impl RenderWorld {
     /// and are left untouched. Scene sprites must be resolved here: the
     /// merge pass below runs before the lazy per-draw resolution, and the
     /// original `finishBuild` shared light over every placed sprite.
-    fn run_share_light(&mut self, world: &World, cache: &Cache, loop_cycle: i32) {
+    fn run_share_light(
+        &mut self,
+        world: &World,
+        cache: &Cache,
+        loop_cycle: i32,
+    ) -> Result<(), RenderLimit> {
         for level in 0..world.max_tile_level {
             for x in 0..world.max_tile_x {
                 for z in 0..world.max_tile_z {
                     if let Some(t) = tile_at(&world.squares, level, x, z) {
-                        self.resolve_tile(world, cache, loop_cycle, level, x, z);
+                        self.resolve_tile(world, cache, loop_cycle, level, x, z)?;
                         for i in 0..t.sprite_count as usize {
                             if let Some(index) = t.sprite(i) {
-                                self.sprite_model_mut(world, cache, loop_cycle, index);
+                                self.sprite_model_mut(world, cache, loop_cycle, index)?;
                             }
                         }
                     }
@@ -1837,21 +2324,22 @@ impl RenderWorld {
                     tile_at(&world.squares, 0, x, z).and_then(|t| t.linked_square.as_ref())
                 {
                     let index = self.tile_index(world, 0, x, z);
-                    self.grow_linked_models(index);
+                    self.grow_linked_models(index)?;
                     if self.linked_models[index]
                         .as_ref()
                         .is_none_or(|s| s.wall_model_stamp == i32::MIN)
                     {
-                        self.resolve_linked_wall(world, cache, loop_cycle, 0, x, z);
+                        self.resolve_linked_wall(world, cache, loop_cycle, 0, x, z)?;
                     }
                     for i in 0..linked.sprite_count as usize {
                         if let Some(sprite_index) = linked.sprite(i) {
-                            self.sprite_model_mut(world, cache, loop_cycle, sprite_index);
+                            self.sprite_model_mut(world, cache, loop_cycle, sprite_index)?;
                         }
                     }
                 }
             }
         }
+        Ok(())
     }
 
     /// The merge + light pass over the resolved tile/sprite models. Each
@@ -1868,7 +2356,7 @@ impl RenderWorld {
         light_src_x: i32,
         light_src_y: i32,
         light_src_z: i32,
-    ) {
+    ) -> Result<(), RenderLimit> {
         let light_magnitude = ((light_src_x * light_src_x
             + light_src_y * light_src_y
             + light_src_z * light_src_z) as f64)
@@ -1879,22 +2367,30 @@ impl RenderWorld {
             for tile_x in 0..world.max_tile_x {
                 for tile_z in 0..world.max_tile_z {
                     let index = self.tile_index(world, level, tile_x, tile_z);
-                    let mut tile = self.tile_models.get_mut(index).and_then(|t| t.take());
+                    let mut tile = self.take_tile_model_box(index, false);
 
                     if let Some(tile) = tile.as_mut() {
-                        if let Some(model1) =
-                            tile.wall_model1.as_mut().and_then(|m| m.as_model_mut())
+                        if let Some(model1) = tile
+                            .wall_model1
+                            .as_mut()
+                            .map(SceneModel::try_as_model_mut_for_render)
+                            .transpose()?
+                            .flatten()
                         {
                             if model1.point_normal.is_some() {
-                                self.share_light_loc(world, level, tile_x, tile_z, 1, 1, model1);
-                                if let Some(model2) =
-                                    tile.wall_model2.as_mut().and_then(|m| m.as_model_mut())
+                                self.share_light_loc(world, level, tile_x, tile_z, 1, 1, model1)?;
+                                if let Some(model2) = tile
+                                    .wall_model2
+                                    .as_mut()
+                                    .map(SceneModel::try_as_model_mut_for_render)
+                                    .transpose()?
+                                    .flatten()
                                 {
                                     if model2.point_normal.is_some() {
                                         self.share_light_loc(
                                             world, level, tile_x, tile_z, 1, 1, model2,
-                                        );
-                                        self.model_share_light(model1, model2, 0, 0, 0, false);
+                                        )?;
+                                        self.model_share_light(model1, model2, 0, 0, 0, false)?;
                                         model2.light(
                                             ambient,
                                             attenuation,
@@ -1914,9 +2410,15 @@ impl RenderWorld {
                             }
                         }
 
-                        if let Some(model) = tile.gd_model.as_mut().and_then(|m| m.as_model_mut()) {
+                        if let Some(model) = tile
+                            .gd_model
+                            .as_mut()
+                            .map(SceneModel::try_as_model_mut_for_render)
+                            .transpose()?
+                            .flatten()
+                        {
                             if model.point_normal.is_some() {
-                                self.share_light_gd(world, level, tile_x, tile_z, model);
+                                self.share_light_gd(world, level, tile_x, tile_z, model)?;
                                 model.light(
                                     ambient,
                                     attenuation,
@@ -1961,9 +2463,7 @@ impl RenderWorld {
                             );
                         }
                     }
-                    if let Some(tile) = tile {
-                        self.tile_models[index] = Some(tile);
-                    }
+                    self.restore_tile_model_box(index, false, tile);
 
                     // The tile's scene sprites (shared across the tiles a
                     // multi-tile sprite spans, so a large loc merges from
@@ -1977,7 +2477,12 @@ impl RenderWorld {
                                 .sprite_models
                                 .get_mut(sprite_index)
                                 .and_then(|s| s.take());
-                            if let Some(model) = sprite.as_mut().and_then(|m| m.as_model_mut()) {
+                            if let Some(model) = sprite
+                                .as_mut()
+                                .map(SceneModel::try_as_model_mut_for_render)
+                                .transpose()?
+                                .flatten()
+                            {
                                 if model.point_normal.is_some() {
                                     if let Some(s) =
                                         world.sprites.get(sprite_index).and_then(|s| s.as_ref())
@@ -1986,7 +2491,7 @@ impl RenderWorld {
                                         let size_z = s.max_tile_z + 1 - s.min_tile_z;
                                         self.share_light_loc(
                                             world, level, tile_x, tile_z, size_x, size_z, model,
-                                        );
+                                        )?;
                                     }
                                     model.light(
                                         ambient,
@@ -1997,7 +2502,7 @@ impl RenderWorld {
                                     );
                                 }
                             }
-                            self.grow_sprite_arrays(sprite_index);
+                            self.grow_sprite_arrays(sprite_index)?;
                             self.sprite_models[sprite_index] = sprite;
                         }
                     }
@@ -2019,17 +2524,27 @@ impl RenderWorld {
                 };
 
                 let index = self.tile_index(world, 0, tile_x, tile_z);
-                let mut tile = self.linked_models.get_mut(index).and_then(|t| t.take());
+                let mut tile = self.take_tile_model_box(index, true);
                 if let Some(tile) = tile.as_mut() {
-                    if let Some(model1) = tile.wall_model1.as_mut().and_then(|m| m.as_model_mut()) {
+                    if let Some(model1) = tile
+                        .wall_model1
+                        .as_mut()
+                        .map(SceneModel::try_as_model_mut_for_render)
+                        .transpose()?
+                        .flatten()
+                    {
                         if model1.point_normal.is_some() {
-                            self.share_light_loc(world, 0, tile_x, tile_z, 1, 1, model1);
-                            if let Some(model2) =
-                                tile.wall_model2.as_mut().and_then(|m| m.as_model_mut())
+                            self.share_light_loc(world, 0, tile_x, tile_z, 1, 1, model1)?;
+                            if let Some(model2) = tile
+                                .wall_model2
+                                .as_mut()
+                                .map(SceneModel::try_as_model_mut_for_render)
+                                .transpose()?
+                                .flatten()
                             {
                                 if model2.point_normal.is_some() {
-                                    self.share_light_loc(world, 0, tile_x, tile_z, 1, 1, model2);
-                                    self.model_share_light(model1, model2, 0, 0, 0, false);
+                                    self.share_light_loc(world, 0, tile_x, tile_z, 1, 1, model2)?;
+                                    self.model_share_light(model1, model2, 0, 0, 0, false)?;
                                     model2.light(
                                         ambient,
                                         attenuation,
@@ -2049,9 +2564,7 @@ impl RenderWorld {
                         }
                     }
                 }
-                if let Some(tile) = tile {
-                    self.linked_models[index] = Some(tile);
-                }
+                self.restore_tile_model_box(index, true, tile);
 
                 for i in 0..linked.sprite_count as usize {
                     let Some(sprite_index) = linked.sprite(i) else {
@@ -2061,7 +2574,12 @@ impl RenderWorld {
                         .sprite_models
                         .get_mut(sprite_index)
                         .and_then(|s| s.take());
-                    if let Some(model) = sprite.as_mut().and_then(|m| m.as_model_mut()) {
+                    if let Some(model) = sprite
+                        .as_mut()
+                        .map(SceneModel::try_as_model_mut_for_render)
+                        .transpose()?
+                        .flatten()
+                    {
                         if model.point_normal.is_some() {
                             if let Some(s) =
                                 world.sprites.get(sprite_index).and_then(|s| s.as_ref())
@@ -2070,7 +2588,7 @@ impl RenderWorld {
                                 let size_z = s.max_tile_z + 1 - s.min_tile_z;
                                 self.share_light_loc(
                                     world, 0, tile_x, tile_z, size_x, size_z, model,
-                                );
+                                )?;
                             }
                             model.light(
                                 ambient,
@@ -2081,11 +2599,12 @@ impl RenderWorld {
                             );
                         }
                     }
-                    self.grow_sprite_arrays(sprite_index);
+                    self.grow_sprite_arrays(sprite_index)?;
                     self.sprite_models[sprite_index] = sprite;
                 }
             }
         }
+        Ok(())
     }
 
     /// `shareLightGd(level, tileX, tileZ, model)` from World.ts 630-658:
@@ -2100,74 +2619,75 @@ impl RenderWorld {
         tile_x: i32,
         tile_z: i32,
         model: &mut Model,
-    ) {
+    ) -> Result<(), RenderLimit> {
         if tile_x < world.max_tile_x {
             let index = self.tile_index(world, level, tile_x + 1, tile_z);
-            let mut tile = self.tile_models.get_mut(index).and_then(|t| t.take());
+            let mut tile = self.take_tile_model_box(index, false);
             if let Some(model_b) = tile
                 .as_mut()
                 .and_then(|t| t.gd_model.as_mut())
-                .and_then(|m| m.as_model_mut())
+                .map(SceneModel::try_as_model_mut_for_render)
+                .transpose()?
+                .flatten()
             {
                 if model_b.point_normal.is_some() {
-                    self.model_share_light(model, model_b, 128, 0, 0, true);
+                    self.model_share_light(model, model_b, 128, 0, 0, true)?;
                 }
             }
-            if let Some(tile) = tile {
-                self.tile_models[index] = Some(tile);
-            }
+            self.restore_tile_model_box(index, false, tile);
         }
 
         if tile_z < world.max_tile_x {
             let index = self.tile_index(world, level, tile_x, tile_z + 1);
-            let mut tile = self.tile_models.get_mut(index).and_then(|t| t.take());
+            let mut tile = self.take_tile_model_box(index, false);
             if let Some(model_b) = tile
                 .as_mut()
                 .and_then(|t| t.gd_model.as_mut())
-                .and_then(|m| m.as_model_mut())
+                .map(SceneModel::try_as_model_mut_for_render)
+                .transpose()?
+                .flatten()
             {
                 if model_b.point_normal.is_some() {
-                    self.model_share_light(model, model_b, 0, 0, 128, true);
+                    self.model_share_light(model, model_b, 0, 0, 128, true)?;
                 }
             }
-            if let Some(tile) = tile {
-                self.tile_models[index] = Some(tile);
-            }
+            self.restore_tile_model_box(index, false, tile);
         }
 
         if tile_x < world.max_tile_x && tile_z < world.max_tile_z {
             let index = self.tile_index(world, level, tile_x + 1, tile_z + 1);
-            let mut tile = self.tile_models.get_mut(index).and_then(|t| t.take());
+            let mut tile = self.take_tile_model_box(index, false);
             if let Some(model_b) = tile
                 .as_mut()
                 .and_then(|t| t.gd_model.as_mut())
-                .and_then(|m| m.as_model_mut())
+                .map(SceneModel::try_as_model_mut_for_render)
+                .transpose()?
+                .flatten()
             {
                 if model_b.point_normal.is_some() {
-                    self.model_share_light(model, model_b, 128, 0, 128, true);
+                    self.model_share_light(model, model_b, 128, 0, 128, true)?;
                 }
             }
-            if let Some(tile) = tile {
-                self.tile_models[index] = Some(tile);
-            }
+            self.restore_tile_model_box(index, false, tile);
         }
 
         if tile_x < world.max_tile_x && tile_z > 0 {
             let index = self.tile_index(world, level, tile_x + 1, tile_z - 1);
-            let mut tile = self.tile_models.get_mut(index).and_then(|t| t.take());
+            let mut tile = self.take_tile_model_box(index, false);
             if let Some(model_b) = tile
                 .as_mut()
                 .and_then(|t| t.gd_model.as_mut())
-                .and_then(|m| m.as_model_mut())
+                .map(SceneModel::try_as_model_mut_for_render)
+                .transpose()?
+                .flatten()
             {
                 if model_b.point_normal.is_some() {
-                    self.model_share_light(model, model_b, 128, 0, -128, true);
+                    self.model_share_light(model, model_b, 128, 0, -128, true)?;
                 }
             }
-            if let Some(tile) = tile {
-                self.tile_models[index] = Some(tile);
-            }
+            self.restore_tile_model_box(index, false, tile);
         }
+        Ok(())
     }
 
     /// `shareLightLoc(level, tileX, tileZ, tileSizeX, tileSizeZ, model)`
@@ -2186,7 +2706,7 @@ impl RenderWorld {
         tile_size_x: i32,
         tile_size_z: i32,
         model_a: &mut Model,
-    ) {
+    ) -> Result<(), RenderLimit> {
         let mut allow_face_removal = true;
 
         let mut min_tile_x = tile_x;
@@ -2229,16 +2749,14 @@ impl RenderWorld {
                             / 4);
 
                     let candidate_index = self.tile_index(world, l, x, z);
-                    let mut candidate = self
-                        .tile_models
-                        .get_mut(candidate_index)
-                        .and_then(|t| t.take());
-
+                    let mut candidate = self.take_tile_model_box(candidate_index, false);
                     if let Some(candidate) = candidate.as_mut() {
                         if let Some(model_b) = candidate
                             .wall_model1
                             .as_mut()
-                            .and_then(|m| m.as_model_mut())
+                            .map(SceneModel::try_as_model_mut_for_render)
+                            .transpose()?
+                            .flatten()
                         {
                             if model_b.point_normal.is_some() {
                                 self.model_share_light(
@@ -2248,13 +2766,15 @@ impl RenderWorld {
                                     offset_y,
                                     offset_z,
                                     allow_face_removal,
-                                );
+                                )?;
                             }
                         }
                         if let Some(model_b) = candidate
                             .wall_model2
                             .as_mut()
-                            .and_then(|m| m.as_model_mut())
+                            .map(SceneModel::try_as_model_mut_for_render)
+                            .transpose()?
+                            .flatten()
                         {
                             if model_b.point_normal.is_some() {
                                 self.model_share_light(
@@ -2264,13 +2784,11 @@ impl RenderWorld {
                                     offset_y,
                                     offset_z,
                                     allow_face_removal,
-                                );
+                                )?;
                             }
                         }
                     }
-                    if let Some(candidate) = candidate {
-                        self.tile_models[candidate_index] = Some(candidate);
-                    }
+                    self.restore_tile_model_box(candidate_index, false, candidate);
 
                     if let Some(t) = tile_at(&world.squares, l, x, z) {
                         for i in 0..t.sprite_count as usize {
@@ -2281,7 +2799,12 @@ impl RenderWorld {
                                 .sprite_models
                                 .get_mut(sprite_index)
                                 .and_then(|s| s.take());
-                            if let Some(model_b) = sprite.as_mut().and_then(|m| m.as_model_mut()) {
+                            if let Some(model_b) = sprite
+                                .as_mut()
+                                .map(SceneModel::try_as_model_mut_for_render)
+                                .transpose()?
+                                .flatten()
+                            {
                                 if model_b.point_normal.is_some() {
                                     let (min_sx, min_sz, size_x, size_z) = if let Some(s) =
                                         world.sprites.get(sprite_index).and_then(|s| s.as_ref())
@@ -2304,10 +2827,10 @@ impl RenderWorld {
                                         offset_y,
                                         sz,
                                         allow_face_removal,
-                                    );
+                                    )?;
                                 }
                             }
-                            self.grow_sprite_arrays(sprite_index);
+                            self.grow_sprite_arrays(sprite_index)?;
                             self.sprite_models[sprite_index] = sprite;
                         }
                     }
@@ -2317,6 +2840,7 @@ impl RenderWorld {
             min_tile_x -= 1;
             allow_face_removal = false;
         }
+        Ok(())
     }
 
     /// `modelShareLight(modelA, modelB, offsetX, offsetY, offsetZ,
@@ -2331,17 +2855,33 @@ impl RenderWorld {
         offset_y: i32,
         offset_z: i32,
         allow_face_removal: bool,
-    ) {
+    ) -> Result<(), RenderLimit> {
         self.share_tic += 1;
 
         let mut merged = 0;
         let vertex_count_b = model_b.num_points;
 
-        if self.share_map.len() < model_a.num_points as usize {
-            self.share_map.resize(model_a.num_points as usize, 0);
+        {
+            let count = model_a.num_points as usize;
+            let additional = count.saturating_sub(self.share_map.len());
+            reserve_vec(
+                &mut self.share_map,
+                additional,
+                &mut self.storage_charges.share_map,
+                self.head_misc.as_ref(),
+            )?;
+            self.share_map.resize(self.share_map.len().max(count), 0);
         }
-        if self.share_map2.len() < vertex_count_b as usize {
-            self.share_map2.resize(vertex_count_b as usize, 0);
+        {
+            let count = vertex_count_b as usize;
+            let additional = count.saturating_sub(self.share_map2.len());
+            reserve_vec(
+                &mut self.share_map2,
+                additional,
+                &mut self.storage_charges.share_map2,
+                self.head_misc.as_ref(),
+            )?;
+            self.share_map2.resize(self.share_map2.len().max(count), 0);
         }
 
         if let (Some(point_normal_a), Some(shared_normal_a)) = (
@@ -2420,7 +2960,7 @@ impl RenderWorld {
         }
 
         if merged < 3 || !allow_face_removal {
-            return;
+            return Ok(());
         }
 
         if let Some(face_render_type) = model_a.face_render_type.as_mut() {
@@ -2450,6 +2990,7 @@ impl RenderWorld {
                 }
             }
         }
+        Ok(())
     }
 
     /// The pre-fill half of `render_all`: drop the previous build's
@@ -2473,27 +3014,41 @@ impl RenderWorld {
         max_level: i32,
         eye_yaw: i32,
         eye_pitch: i32,
-    ) {
+    ) -> Result<(), RenderLimit> {
+        self.prepare_fixed_buffers()?;
         let corners =
             (world.max_tile_level * (world.max_tile_x + 1) * (world.max_tile_z + 1)) as usize;
-        if self.occlusion_cycle.len() != corners {
-            self.occlusion_cycle = vec![0; corners];
+        {
+            let additional = corners.saturating_sub(self.occlusion_cycle.len());
+            reserve_vec(
+                &mut self.occlusion_cycle,
+                additional,
+                &mut self.storage_charges.occlusion,
+                self.head_misc.as_ref(),
+            )?;
+            if self.occlusion_cycle.len() != corners {
+                self.occlusion_cycle.resize(corners, 0);
+                self.occlusion_cycle.fill(0);
+            }
         }
         if world.build_generation != self.last_build_generation {
-            self.tile_models.clear();
-            self.linked_models.clear();
+            self.clear_tile_models();
             self.sprite_models.clear();
             self.sprite_stamps.clear();
             self.last_build_generation = world.build_generation;
         }
-        if world.take_share_light_pending() {
-            self.run_share_light(world, cache, loop_cycle);
-            self.apply_share_light(world, 64, 768, -50, -10, -50);
+        if world.share_light_pending {
+            self.clear_tile_models();
+            self.sprite_models.clear();
+            self.sprite_stamps.clear();
+            self.run_share_light(world, cache, loop_cycle)?;
+            self.apply_share_light(world, 64, 768, -50, -10, -50)?;
+            world.share_light_pending = false;
         }
         // Task 5 rule 6: an unheaded build recorded only the tile stamps;
         // the first paint after the build materializes the overlay meshes.
-        if world.take_overlay_pending() {
-            world.materialize_overlay();
+        if world.overlay_pending {
+            self.materialize_overlay(world)?;
         }
 
         if eye_x < 0 {
@@ -2596,6 +3151,7 @@ impl RenderWorld {
                 }
             }
         }
+        Ok(())
     }
 
     /// `renderAll(eyeX, eyeY, eyeZ, maxLevel, eyeYaw, eyePitch)` from
@@ -2619,7 +3175,7 @@ impl RenderWorld {
         max_level: i32,
         eye_yaw: i32,
         eye_pitch: i32,
-    ) {
+    ) -> Result<(), RenderLimit> {
         self.render_all_with_varps(
             world,
             pix,
@@ -2633,7 +3189,7 @@ impl RenderWorld {
             max_level,
             eye_yaw,
             eye_pitch,
-        );
+        )
     }
 
     /// The live-client pass borrows varps; immutable cache tables remain
@@ -2652,14 +3208,14 @@ impl RenderWorld {
         max_level: i32,
         eye_yaw: i32,
         eye_pitch: i32,
-    ) {
+    ) -> Result<(), RenderLimit> {
         // The pre-fill state (task 7): the build/share-light check, camera
         // fields, viewport bounds and the per-tile draw-front marking. The
         // wgpu backend runs this alone and rasterizes the marked tiles
         // itself; the CPU path runs it here ahead of the fill passes.
         self.prepare_scene(
             world, cache, loop_cycle, eye_x, eye_y, eye_z, max_level, eye_yaw, eye_pitch,
-        );
+        )?;
 
         // Two fill passes, nearest-to-farthest ring order (`true` then
         // `false` for `checkAdjacent`), aborting when every tile is drawn.
@@ -2689,7 +3245,7 @@ impl RenderWorld {
                                     varps,
                                     (level, right_tile_x, forward_tile_z),
                                     true,
-                                );
+                                )?;
                             }
                         }
 
@@ -2706,7 +3262,7 @@ impl RenderWorld {
                                     varps,
                                     (level, right_tile_x, backward_tile_z),
                                     true,
-                                );
+                                )?;
                             }
                         }
                     }
@@ -2724,7 +3280,7 @@ impl RenderWorld {
                                     varps,
                                     (level, left_tile_x, forward_tile_z),
                                     true,
-                                );
+                                )?;
                             }
                         }
 
@@ -2740,14 +3296,14 @@ impl RenderWorld {
                                     varps,
                                     (level, left_tile_x, backward_tile_z),
                                     true,
-                                );
+                                )?;
                             }
                         }
                     }
 
                     if self.fill_left == 0 {
                         world.click = false;
-                        return;
+                        return Ok(());
                     }
                 }
             }
@@ -2779,7 +3335,7 @@ impl RenderWorld {
                                     varps,
                                     (level, right_tile_x, forward_tile_z),
                                     false,
-                                );
+                                )?;
                             }
                         }
 
@@ -2796,7 +3352,7 @@ impl RenderWorld {
                                     varps,
                                     (level, right_tile_x, backward_tile_z),
                                     false,
-                                );
+                                )?;
                             }
                         }
                     }
@@ -2814,7 +3370,7 @@ impl RenderWorld {
                                     varps,
                                     (level, left_tile_x, forward_tile_z),
                                     false,
-                                );
+                                )?;
                             }
                         }
 
@@ -2830,14 +3386,14 @@ impl RenderWorld {
                                     varps,
                                     (level, left_tile_x, backward_tile_z),
                                     false,
-                                );
+                                )?;
                             }
                         }
                     }
 
                     if self.fill_left == 0 {
                         world.click = false;
-                        return;
+                        return Ok(());
                     }
                 }
             }
@@ -2851,6 +3407,7 @@ impl RenderWorld {
         if world.ground_x != -1 {
             world.click = false;
         }
+        Ok(())
     }
 
     /// The wgpu scene pass: `render_all`'s painter traversal (visibility,
@@ -2875,7 +3432,7 @@ impl RenderWorld {
         eye_yaw: i32,
         eye_pitch: i32,
         mesh: &mut SceneMesh,
-    ) {
+    ) -> Result<(), RenderLimit> {
         self.capture_scene_with_varps(
             world,
             pix,
@@ -2889,7 +3446,7 @@ impl RenderWorld {
             eye_yaw,
             eye_pitch,
             mesh,
-        );
+        )
     }
 
     /// The GPU capture uses the same current location forms as CPU paint.
@@ -2907,15 +3464,20 @@ impl RenderWorld {
         eye_yaw: i32,
         eye_pitch: i32,
         mesh: &mut SceneMesh,
-    ) {
+    ) -> Result<(), RenderLimit> {
+        let cleanup = CaptureWorldScope {
+            render: self,
+            world,
+        };
+        mesh.prepare_budget()?;
         mesh.clear();
-        pix.capture = Some(std::mem::take(mesh));
+        let mut capture = SceneCaptureScope::new(pix, mesh);
         // The scene viewport bounds `world_render` culls against. Nothing
         // is written through it while the capture is bound.
         let mut surface = Pix2D::with_pixels(&mut [], SCENE_VIEW_W, SCENE_VIEW_H);
-        self.render_all_with_varps(
-            world,
-            pix,
+        cleanup.render.render_all_with_varps(
+            cleanup.world,
+            capture.pix(),
             &mut surface,
             cache,
             loop_cycle,
@@ -2926,8 +3488,7 @@ impl RenderWorld {
             max_level,
             eye_yaw,
             eye_pitch,
-        );
-        *mesh = pix.capture.take().unwrap_or_default();
+        )
     }
 
     /// The captured camera (the `prepare_scene` fixed-point trig + eye) the
@@ -3152,14 +3713,13 @@ impl RenderWorld {
         }
 
         if crate::render_debug_enabled() {
-            let mut tiles = Vec::new();
-            for i in 0..self.num_active_occluders as usize {
-                if let Some(index) = self.active_occluders.get(i).copied().flatten() {
-                    if let Some(o) = world.occluders.get(index).and_then(|o| o.as_ref()) {
-                        tiles.push((o.min_tile_x, o.min_tile_z, o.max_tile_x, o.max_tile_z));
-                    }
-                }
-            }
+            let tiles = DebugList(
+                self.active_occluders[..self.num_active_occluders as usize]
+                    .iter()
+                    .flatten()
+                    .filter_map(|&index| world.occluders.get(index)?.as_ref())
+                    .map(|o| (o.min_tile_x, o.min_tile_z, o.max_tile_x, o.max_tile_z)),
+            );
             eprintln!(
                 "[occluder] active={} tiles={tiles:?}",
                 self.num_active_occluders
@@ -3170,7 +3730,19 @@ impl RenderWorld {
     /// Java/TS `LinkList.push`: if the square is already queued, unlink it
     /// and append at the tail. Stamping the square and the deque entry makes
     /// the older copy a no-op when popped.
-    fn enqueue_fill(&mut self, world: &mut World, level: i32, x: i32, z: i32) {
+    fn enqueue_fill(
+        &mut self,
+        world: &mut World,
+        level: i32,
+        x: i32,
+        z: i32,
+    ) -> Result<(), RenderLimit> {
+        reserve_deque(
+            &mut self.fill_queue,
+            1,
+            &mut self.storage_charges.fill_queue,
+            self.head_misc.as_ref(),
+        )?;
         self.fill_gen = self.fill_gen.wrapping_add(1);
         if self.fill_gen == 0 {
             self.fill_gen = 1;
@@ -3180,6 +3752,7 @@ impl RenderWorld {
             tile.fill_stamp = stamp;
         }
         self.fill_queue.push_back((level, x, z, stamp));
+        Ok(())
     }
 
     /// `fill(next, checkAdjacent)` from client-ts 1389-1923. Queue entries
@@ -3195,7 +3768,7 @@ impl RenderWorld {
         loop_cycle: i32,
         next: (i32, i32, i32),
         check_adjacent: bool,
-    ) {
+    ) -> Result<(), RenderLimit> {
         self.fill_with_varps(
             world,
             pix,
@@ -3205,7 +3778,7 @@ impl RenderWorld {
             &[],
             next,
             check_adjacent,
-        );
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3219,14 +3792,14 @@ impl RenderWorld {
         varps: &[i32],
         next: (i32, i32, i32),
         mut check_adjacent: bool,
-    ) {
-        self.enqueue_fill(world, next.0, next.1, next.2);
+    ) -> Result<(), RenderLimit> {
+        self.enqueue_fill(world, next.0, next.1, next.2)?;
 
         'fill: loop {
             // `do { tile = popFront(); if (!tile) return; } while (!tile.drawBack)`
             let (tile_x, tile_z, level) = loop {
                 let Some((level, x, z, stamp)) = self.fill_queue.pop_front() else {
-                    return;
+                    return Ok(());
                 };
                 let tile = tile_at(&world.squares, level, x, z);
                 if !tile.is_some_and(|t| t.draw_back && t.fill_stamp == stamp) {
@@ -3355,7 +3928,7 @@ impl RenderWorld {
                         self.render_quick_ground(
                             world, pix, surface, quick, 0, tile_x, tile_z, sin_pitch, cos_pitch,
                             sin_yaw, cos_yaw,
-                        );
+                        )?;
                     }
                 } else {
                     let linked_ground = tile_at(&world.squares, level, tile_x, tile_z)
@@ -3366,7 +3939,7 @@ impl RenderWorld {
                             self.render_ground(
                                 world, pix, surface, tile_x, tile_z, ground, sin_pitch, cos_pitch,
                                 sin_yaw, cos_yaw,
-                            );
+                            )?;
                         }
                     }
                 }
@@ -3380,14 +3953,14 @@ impl RenderWorld {
                         if let Some(model) = self
                             .linked_wall_models_mut(
                                 &*world, cache, loop_cycle, level, tile_x, tile_z,
-                            )
+                            )?
                             .0
                             .as_mut()
                         {
-                            model.world_render(
+                            model.try_world_render(
                                 cache, loop_cycle, varps, pix, surface, 0, sin_pitch, cos_pitch,
                                 sin_yaw, cos_yaw, wall_x, wall_y, wall_z, typecode,
-                            );
+                            )?;
                         }
                     }
                 }
@@ -3405,10 +3978,10 @@ impl RenderWorld {
                         let (yaw, typecode, x, y, z) =
                             (sprite.yaw, sprite.typecode, sprite.x, sprite.y, sprite.z);
                         if let Some(model) = self
-                            .sprite_model_mut(&*world, cache, loop_cycle, index)
+                            .sprite_model_mut(&*world, cache, loop_cycle, index)?
                             .as_mut()
                         {
-                            model.world_render(
+                            model.try_world_render(
                                 cache,
                                 loop_cycle,
                                 varps,
@@ -3423,7 +3996,7 @@ impl RenderWorld {
                                 y - cy,
                                 z - cz,
                                 typecode,
-                            );
+                            )?;
                         }
                     }
                 }
@@ -3447,7 +4020,7 @@ impl RenderWorld {
                             cos_pitch,
                             sin_yaw,
                             cos_yaw,
-                        );
+                        )?;
                     }
                 } else {
                     let ground = tile_at(&world.squares, level, tile_x, tile_z)
@@ -3458,7 +4031,7 @@ impl RenderWorld {
                             self.render_ground(
                                 world, pix, surface, tile_x, tile_z, ground, sin_pitch, cos_pitch,
                                 sin_yaw, cos_yaw,
-                            );
+                            )?;
                         }
                     }
                 }
@@ -3536,17 +4109,17 @@ impl RenderWorld {
                         let mut submitted = false;
                         if !occluded {
                             if let Some(model) = self
-                                .wall_models_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)
+                                .wall_models_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)?
                                 .0
                                 .as_mut()
                             {
                                 #[cfg(test)]
                                 fill_trace::record(tile_x, tile_z, FillKind::Wall, typecode);
                                 dump_loc_shades(tile_x, tile_z, typecode, "wall", model);
-                                model.world_render(
+                                model.try_world_render(
                                     cache, loop_cycle, varps, pix, surface, 0, sin_pitch,
                                     cos_pitch, sin_yaw, cos_yaw, wall_x, wall_y, wall_z, typecode,
-                                );
+                                )?;
                                 submitted = true;
                             }
                         }
@@ -3561,17 +4134,17 @@ impl RenderWorld {
                         let mut submitted = false;
                         if !occluded {
                             if let Some(model) = self
-                                .wall_models_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)
+                                .wall_models_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)?
                                 .1
                                 .as_mut()
                             {
                                 #[cfg(test)]
                                 fill_trace::record(tile_x, tile_z, FillKind::Wall, typecode);
                                 dump_loc_shades(tile_x, tile_z, typecode, "wall2", model);
-                                model.world_render(
+                                model.try_world_render(
                                     cache, loop_cycle, varps, pix, surface, 0, sin_pitch,
                                     cos_pitch, sin_yaw, cos_yaw, wall_x, wall_y, wall_z, typecode,
-                                );
+                                )?;
                                 submitted = true;
                             }
                         }
@@ -3586,7 +4159,7 @@ impl RenderWorld {
                     .map(|d| (d.wshape, d.angle, d.typecode, d.x - cx, d.y - cy, d.z - cz));
                 if let Some((wshape, angle, typecode, decor_x, decor_y, decor_z)) = decor_data {
                     let min_y = self
-                        .decor_model_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)
+                        .decor_model_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)?
                         .as_ref()
                         .map(|m| m.min_y())
                         .unwrap_or(1000);
@@ -3600,14 +4173,14 @@ impl RenderWorld {
                     } else if (wshape & front_wall_types) != 0 {
                         #[cfg_attr(not(feature = "render-diagnostics"), allow(unused_variables))]
                         let model = if let Some(decor) = self
-                            .decor_model_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)
+                            .decor_model_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)?
                             .as_mut()
                         {
                             dump_loc_shades(tile_x, tile_z, typecode, "decor", decor);
-                            decor.world_render(
+                            decor.try_world_render(
                                 cache, loop_cycle, varps, pix, surface, angle, sin_pitch,
                                 cos_pitch, sin_yaw, cos_yaw, decor_x, decor_y, decor_z, typecode,
-                            );
+                            )?;
                             "resolved"
                         } else {
                             "missing"
@@ -3651,11 +4224,11 @@ impl RenderWorld {
                             let draw_z =
                                 decor_z + DECORZOF.get(angle as usize).copied().unwrap_or(0);
                             if let Some(decor) = self
-                                .decor_model_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)
+                                .decor_model_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)?
                                 .as_mut()
                             {
                                 dump_loc_shades(tile_x, tile_z, typecode, "decor", decor);
-                                decor.world_render(
+                                decor.try_world_render(
                                     cache,
                                     loop_cycle,
                                     varps,
@@ -3670,7 +4243,7 @@ impl RenderWorld {
                                     decor_y,
                                     draw_z,
                                     typecode,
-                                );
+                                )?;
                                 offset_submitted = true;
                             }
                         }
@@ -3681,11 +4254,11 @@ impl RenderWorld {
                             let draw_z =
                                 decor_z + DECORZOF2.get(angle as usize).copied().unwrap_or(0);
                             if let Some(decor) = self
-                                .decor_model_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)
+                                .decor_model_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)?
                                 .as_mut()
                             {
                                 dump_loc_shades(tile_x, tile_z, typecode, "decor", decor);
-                                decor.world_render(
+                                decor.try_world_render(
                                     cache,
                                     loop_cycle,
                                     varps,
@@ -3700,7 +4273,7 @@ impl RenderWorld {
                                     decor_y,
                                     draw_z,
                                     typecode,
-                                );
+                                )?;
                                 offset_submitted = true;
                             }
                         }
@@ -3746,13 +4319,13 @@ impl RenderWorld {
                         .map(|gd| (gd.typecode, gd.x - cx, gd.y - cy, gd.z - cz));
                     if let Some((typecode, gd_x, gd_y, gd_z)) = ground_decor_data {
                         if let Some(model) = self
-                            .gd_model_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)
+                            .gd_model_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)?
                             .as_mut()
                         {
-                            model.world_render(
+                            model.try_world_render(
                                 cache, loop_cycle, varps, pix, surface, 0, sin_pitch, cos_pitch,
                                 sin_yaw, cos_yaw, gd_x, gd_y, gd_z, typecode,
-                            );
+                            )?;
                         }
                     }
 
@@ -3762,29 +4335,29 @@ impl RenderWorld {
                     if let Some((typecode, ox, oy, oz)) = ground_object_data {
                         let height = self.ground_object_height(
                             &*world, cache, loop_cycle, level, tile_x, tile_z,
-                        );
+                        )?;
                         if height == 0 {
                             let (bottom, middle, top) =
-                                self.obj_models_mut(&*world, level, tile_x, tile_z);
+                                self.obj_models_mut(&*world, level, tile_x, tile_z)?;
                             if let Some(model) = bottom.as_mut() {
-                                model.world_render(
+                                model.try_world_render(
                                     cache, loop_cycle, varps, pix, surface, 0, sin_pitch,
                                     cos_pitch, sin_yaw, cos_yaw, ox, oy, oz, typecode,
-                                );
+                                )?;
                             }
 
                             if let Some(model) = middle.as_mut() {
-                                model.world_render(
+                                model.try_world_render(
                                     cache, loop_cycle, varps, pix, surface, 0, sin_pitch,
                                     cos_pitch, sin_yaw, cos_yaw, ox, oy, oz, typecode,
-                                );
+                                )?;
                             }
 
                             if let Some(model) = top.as_mut() {
-                                model.world_render(
+                                model.try_world_render(
                                     cache, loop_cycle, varps, pix, surface, 0, sin_pitch,
                                     cos_pitch, sin_yaw, cos_yaw, ox, oy, oz, typecode,
-                                );
+                                )?;
                             }
                         }
                     }
@@ -3798,28 +4371,28 @@ impl RenderWorld {
                     if tile_x < gx && (spans & 0x4) != 0 {
                         let adjacent = tile_at(&world.squares, level, tile_x + 1, tile_z);
                         if adjacent.is_some_and(|t| t.draw_back) {
-                            self.enqueue_fill(world, level, tile_x + 1, tile_z);
+                            self.enqueue_fill(world, level, tile_x + 1, tile_z)?;
                         }
                     }
 
                     if tile_z < gz && (spans & 0x2) != 0 {
                         let adjacent = tile_at(&world.squares, level, tile_x, tile_z + 1);
                         if adjacent.is_some_and(|t| t.draw_back) {
-                            self.enqueue_fill(world, level, tile_x, tile_z + 1);
+                            self.enqueue_fill(world, level, tile_x, tile_z + 1)?;
                         }
                     }
 
                     if tile_x > gx && (spans & 0x1) != 0 {
                         let adjacent = tile_at(&world.squares, level, tile_x - 1, tile_z);
                         if adjacent.is_some_and(|t| t.draw_back) {
-                            self.enqueue_fill(world, level, tile_x - 1, tile_z);
+                            self.enqueue_fill(world, level, tile_x - 1, tile_z)?;
                         }
                     }
 
                     if tile_z > gz && (spans & 0x8) != 0 {
                         let adjacent = tile_at(&world.squares, level, tile_x, tile_z - 1);
                         if adjacent.is_some_and(|t| t.draw_back) {
-                            self.enqueue_fill(world, level, tile_x, tile_z - 1);
+                            self.enqueue_fill(world, level, tile_x, tile_z - 1)?;
                         }
                     }
                 }
@@ -3830,16 +4403,21 @@ impl RenderWorld {
             let (corner_sides, sprite_pairs, sides_before, sides_after) =
                 tile_at(&world.squares, level, tile_x, tile_z)
                     .map(|t| {
+                        let pairs: [(Option<usize>, i32); 5] = std::array::from_fn(|i| {
+                            if i < t.sprite_count as usize {
+                                (t.sprite(i), t.sprite_span[i])
+                            } else {
+                                (None, 0)
+                            }
+                        });
                         (
                             i32::from(t.corner_sides),
-                            (0..t.sprite_count as usize)
-                                .map(|i| (t.sprite(i), t.sprite_span[i]))
-                                .collect::<Vec<_>>(),
+                            pairs,
                             i32::from(t.sides_before_corner),
                             i32::from(t.sides_after_corner),
                         )
                     })
-                    .unwrap_or((0, Vec::new(), 0, 0));
+                    .unwrap_or((0, [(None, 0); 5], 0, 0));
             if corner_sides != 0 {
                 let mut draw = true;
                 for (sprite_index, span) in &sprite_pairs {
@@ -3864,16 +4442,16 @@ impl RenderWorld {
                     if let Some((angle1, typecode, wall_x, wall_y, wall_z)) = wall_data {
                         if !self.wall_occluded(world, original_level, tile_x, tile_z, angle1) {
                             if let Some(model) = self
-                                .wall_models_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)
+                                .wall_models_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)?
                                 .0
                                 .as_mut()
                             {
                                 #[cfg(test)]
                                 fill_trace::record(tile_x, tile_z, FillKind::Wall, typecode);
-                                model.world_render(
+                                model.try_world_render(
                                     cache, loop_cycle, varps, pix, surface, 0, sin_pitch,
                                     cos_pitch, sin_yaw, cos_yaw, wall_x, wall_y, wall_z, typecode,
-                                );
+                                )?;
                             }
                         }
                     }
@@ -4095,7 +4673,7 @@ impl RenderWorld {
                         )
                     };
                     let model_min_y = self
-                        .sprite_model_mut(&*world, cache, loop_cycle, farthest)
+                        .sprite_model_mut(&*world, cache, loop_cycle, farthest)?
                         .as_ref()
                         .map(|m| m.min_y())
                         .unwrap_or(0);
@@ -4113,12 +4691,12 @@ impl RenderWorld {
                     let mut sprite_submitted = false;
                     if !sprite_occluded {
                         if let Some(model) = self
-                            .sprite_model_mut(&*world, cache, loop_cycle, farthest)
+                            .sprite_model_mut(&*world, cache, loop_cycle, farthest)?
                             .as_mut()
                         {
                             #[cfg(test)]
                             fill_trace::record(tile_x, tile_z, FillKind::Sprite, typecode);
-                            model.world_render(
+                            model.try_world_render(
                                 cache,
                                 loop_cycle,
                                 varps,
@@ -4133,7 +4711,7 @@ impl RenderWorld {
                                 sy - cy,
                                 sz - cz,
                                 typecode,
-                            );
+                            )?;
                             sprite_submitted = true;
                         }
                     }
@@ -4164,9 +4742,9 @@ impl RenderWorld {
                             let draw_back = occupied.draw_back;
 
                             if corner_sides != 0 {
-                                self.enqueue_fill(world, level, x, z);
+                                self.enqueue_fill(world, level, x, z)?;
                             } else if (x != tile_x || z != tile_z) && draw_back {
-                                self.enqueue_fill(world, level, x, z);
+                                self.enqueue_fill(world, level, x, z)?;
                             }
                         }
                     }
@@ -4231,11 +4809,12 @@ impl RenderWorld {
                 .map(|o| (o.typecode, o.x - cx, o.y - cy, o.z - cz));
             if let Some((typecode, ox, oy, oz)) = ground_object_data {
                 let height =
-                    self.ground_object_height(&*world, cache, loop_cycle, level, tile_x, tile_z);
+                    self.ground_object_height(&*world, cache, loop_cycle, level, tile_x, tile_z)?;
                 if height != 0 {
-                    let (bottom, middle, top) = self.obj_models_mut(&*world, level, tile_x, tile_z);
+                    let (bottom, middle, top) =
+                        self.obj_models_mut(&*world, level, tile_x, tile_z)?;
                     if let Some(model) = bottom.as_mut() {
-                        model.world_render(
+                        model.try_world_render(
                             cache,
                             loop_cycle,
                             varps,
@@ -4250,11 +4829,11 @@ impl RenderWorld {
                             oy - height,
                             oz,
                             typecode,
-                        );
+                        )?;
                     }
 
                     if let Some(model) = middle.as_mut() {
-                        model.world_render(
+                        model.try_world_render(
                             cache,
                             loop_cycle,
                             varps,
@@ -4269,11 +4848,11 @@ impl RenderWorld {
                             oy - height,
                             oz,
                             typecode,
-                        );
+                        )?;
                     }
 
                     if let Some(model) = top.as_mut() {
-                        model.world_render(
+                        model.try_world_render(
                             cache,
                             loop_cycle,
                             varps,
@@ -4288,7 +4867,7 @@ impl RenderWorld {
                             oy - height,
                             oz,
                             typecode,
-                        );
+                        )?;
                     }
                 }
             }
@@ -4303,7 +4882,7 @@ impl RenderWorld {
                     .map(|d| (d.wshape, d.angle, d.typecode, d.x - cx, d.y - cy, d.z - cz));
                 if let Some((wshape, angle, typecode, decor_x, decor_y, decor_z)) = decor_data {
                     let min_y = self
-                        .decor_model_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)
+                        .decor_model_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)?
                         .as_ref()
                         .map(|m| m.min_y())
                         .unwrap_or(1000);
@@ -4317,14 +4896,14 @@ impl RenderWorld {
                     } else if (wshape & back_wall_types) != 0 {
                         #[cfg_attr(not(feature = "render-diagnostics"), allow(unused_variables))]
                         let model = if let Some(decor) = self
-                            .decor_model_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)
+                            .decor_model_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)?
                             .as_mut()
                         {
                             dump_loc_shades(tile_x, tile_z, typecode, "decor", decor);
-                            decor.world_render(
+                            decor.try_world_render(
                                 cache, loop_cycle, varps, pix, surface, angle, sin_pitch,
                                 cos_pitch, sin_yaw, cos_yaw, decor_x, decor_y, decor_z, typecode,
-                            );
+                            )?;
                             "resolved"
                         } else {
                             "missing"
@@ -4368,11 +4947,11 @@ impl RenderWorld {
                             let draw_z =
                                 decor_z + DECORZOF.get(angle as usize).copied().unwrap_or(0);
                             if let Some(decor) = self
-                                .decor_model_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)
+                                .decor_model_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)?
                                 .as_mut()
                             {
                                 dump_loc_shades(tile_x, tile_z, typecode, "decor", decor);
-                                decor.world_render(
+                                decor.try_world_render(
                                     cache,
                                     loop_cycle,
                                     varps,
@@ -4387,7 +4966,7 @@ impl RenderWorld {
                                     decor_y,
                                     draw_z,
                                     typecode,
-                                );
+                                )?;
                                 offset_submitted = true;
                             }
                         }
@@ -4398,11 +4977,11 @@ impl RenderWorld {
                             let draw_z =
                                 decor_z + DECORZOF2.get(angle as usize).copied().unwrap_or(0);
                             if let Some(decor) = self
-                                .decor_model_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)
+                                .decor_model_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)?
                                 .as_mut()
                             {
                                 dump_loc_shades(tile_x, tile_z, typecode, "decor", decor);
-                                decor.world_render(
+                                decor.try_world_render(
                                     cache,
                                     loop_cycle,
                                     varps,
@@ -4417,7 +4996,7 @@ impl RenderWorld {
                                     decor_y,
                                     draw_z,
                                     typecode,
-                                );
+                                )?;
                                 offset_submitted = true;
                             }
                         }
@@ -4467,17 +5046,17 @@ impl RenderWorld {
                         let mut submitted = false;
                         if !occluded {
                             if let Some(model) = self
-                                .wall_models_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)
+                                .wall_models_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)?
                                 .1
                                 .as_mut()
                             {
                                 #[cfg(test)]
                                 fill_trace::record(tile_x, tile_z, FillKind::Wall, typecode);
                                 dump_loc_shades(tile_x, tile_z, typecode, "wall2", model);
-                                model.world_render(
+                                model.try_world_render(
                                     cache, loop_cycle, varps, pix, surface, 0, sin_pitch,
                                     cos_pitch, sin_yaw, cos_yaw, wall_x, wall_y, wall_z, typecode,
-                                );
+                                )?;
                                 submitted = true;
                             }
                         }
@@ -4492,17 +5071,17 @@ impl RenderWorld {
                         let mut submitted = false;
                         if !occluded {
                             if let Some(model) = self
-                                .wall_models_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)
+                                .wall_models_mut(&*world, cache, loop_cycle, level, tile_x, tile_z)?
                                 .0
                                 .as_mut()
                             {
                                 #[cfg(test)]
                                 fill_trace::record(tile_x, tile_z, FillKind::Wall, typecode);
                                 dump_loc_shades(tile_x, tile_z, typecode, "wall", model);
-                                model.world_render(
+                                model.try_world_render(
                                     cache, loop_cycle, varps, pix, surface, 0, sin_pitch,
                                     cos_pitch, sin_yaw, cos_yaw, wall_x, wall_y, wall_z, typecode,
-                                );
+                                )?;
                                 submitted = true;
                             }
                         }
@@ -4516,35 +5095,35 @@ impl RenderWorld {
             if level < world.max_tile_level - 1 {
                 let above = tile_at(&world.squares, level + 1, tile_x, tile_z);
                 if above.is_some_and(|t| t.draw_back) {
-                    self.enqueue_fill(world, level + 1, tile_x, tile_z);
+                    self.enqueue_fill(world, level + 1, tile_x, tile_z)?;
                 }
             }
 
             if tile_x < gx {
                 let adjacent = tile_at(&world.squares, level, tile_x + 1, tile_z);
                 if adjacent.is_some_and(|t| t.draw_back) {
-                    self.enqueue_fill(world, level, tile_x + 1, tile_z);
+                    self.enqueue_fill(world, level, tile_x + 1, tile_z)?;
                 }
             }
 
             if tile_z < gz {
                 let adjacent = tile_at(&world.squares, level, tile_x, tile_z + 1);
                 if adjacent.is_some_and(|t| t.draw_back) {
-                    self.enqueue_fill(world, level, tile_x, tile_z + 1);
+                    self.enqueue_fill(world, level, tile_x, tile_z + 1)?;
                 }
             }
 
             if tile_x > gx {
                 let adjacent = tile_at(&world.squares, level, tile_x - 1, tile_z);
                 if adjacent.is_some_and(|t| t.draw_back) {
-                    self.enqueue_fill(world, level, tile_x - 1, tile_z);
+                    self.enqueue_fill(world, level, tile_x - 1, tile_z)?;
                 }
             }
 
             if tile_z > gz {
                 let adjacent = tile_at(&world.squares, level, tile_x, tile_z - 1);
                 if adjacent.is_some_and(|t| t.draw_back) {
-                    self.enqueue_fill(world, level, tile_x, tile_z - 1);
+                    self.enqueue_fill(world, level, tile_x, tile_z - 1)?;
                 }
             }
         }
@@ -4568,12 +5147,12 @@ impl RenderWorld {
         cos_eye_pitch: i32,
         sin_eye_yaw: i32,
         cos_eye_yaw: i32,
-    ) {
-        if let Some(mut mesh) = pix.capture.take() {
+    ) -> Result<(), RenderLimit> {
+        if pix.capture.is_some() {
             let cam = self.scene_cam();
-            emit_quick_ground(world, pix, &mut mesh, &cam, ground, level, tile_x, tile_z);
-            pix.capture = Some(mesh);
-            return;
+            let mut capture = TakenCapture::new(pix);
+            let (pix, mesh) = capture.parts();
+            return emit_quick_ground(world, pix, mesh, &cam, ground, level, tile_x, tile_z);
         }
         let mut x0 = (tile_x << 7) - self.cx;
         let mut x1 = x0 + 128;
@@ -4610,7 +5189,7 @@ impl RenderWorld {
         y0 = tmp;
 
         if z0 < 50 {
-            return;
+            return Ok(());
         }
 
         tmp = (z1
@@ -4634,7 +5213,7 @@ impl RenderWorld {
         y1 = tmp;
 
         if z1 < 50 {
-            return;
+            return Ok(());
         }
 
         tmp = (z2
@@ -4658,7 +5237,7 @@ impl RenderWorld {
         y2 = tmp;
 
         if z2 < 50 {
-            return;
+            return Ok(());
         }
 
         tmp = (z3
@@ -4682,7 +5261,7 @@ impl RenderWorld {
         y3 = tmp;
 
         if z3 < 50 {
-            return;
+            return Ok(());
         }
 
         let px0 = pix.origin_x + x0.wrapping_shl(9).checked_div(z0).unwrap_or(0);
@@ -4878,6 +5457,7 @@ impl RenderWorld {
                 );
             }
         }
+        Ok(())
     }
 
     /// `renderGround(tileX, tileZ, ground, ...)` from client-ts 2089-2188.
@@ -4895,13 +5475,15 @@ impl RenderWorld {
         cos_eye_pitch: i32,
         sin_eye_yaw: i32,
         cos_eye_yaw: i32,
-    ) {
-        if let Some(mut mesh) = pix.capture.take() {
+    ) -> Result<(), RenderLimit> {
+        if pix.capture.is_some() {
             let cam = self.scene_cam();
-            emit_ground(
+            let mut capture = TakenCapture::new(pix);
+            let (pix, mesh) = capture.parts();
+            return emit_ground(
                 world,
                 pix,
-                &mut mesh,
+                mesh,
                 &cam,
                 ground,
                 tile_x,
@@ -4910,8 +5492,6 @@ impl RenderWorld {
                 &mut self.ground_draw_texture_vertex_y,
                 &mut self.ground_draw_texture_vertex_z,
             );
-            pix.capture = Some(mesh);
-            return;
         }
         let mut vertex_count = ground.vertices();
 
@@ -4941,7 +5521,7 @@ impl RenderWorld {
             y = tmp;
 
             if z < 50 {
-                return;
+                return Ok(());
             }
 
             if ground.face_texture.is_some() {
@@ -5089,6 +5669,7 @@ impl RenderWorld {
                 }
             }
         }
+        Ok(())
     }
 
     /// `groundOccluded(level, x, z)` from client-ts 2189-2215.
@@ -5521,51 +6102,78 @@ struct SceneCam {
     cos_yaw: i32,
 }
 
-/// One triangle vertex of the GPU scene mesh: a camera-space position plus
-/// the packed RuneLite-GPU-plugin attributes — `abhsl` (alpha << 24 |
-/// polygon hclip << 16 | raw 16-bit face shade) and, for textured faces,
-/// the signed 16-bit texture `u`/`v` (texture units × 256) and the
-/// `texture id + 1` (`0` means flat, i.e. untextured). `bytemuck::Pod` lets
-/// the backend upload the reused 24-byte vertices as one raw byte stream.
+/// One lossless 16-byte scene vertex, in the capture's painter order.
+///
+/// Captured camera-space coordinates must fit `[-32768, 32767]`.
+/// Construction checks that range in every build before narrowing. An
+/// out-of-range coordinate returns a typed render fault, not a wrapped vertex.
+/// Decoded model-space coordinates and texture coordinates have separate domains.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuVertex {
-    pub x: f32,
-    pub y: f32,
-    pub z: f32,
-    pub abhsl: u32,
-    pub uv_tex: u32,
-    pub v: u32,
+    xyz: [i16; 3],
+    shade: u16,
+    uv: [i16; 2],
+    attributes: u32,
 }
+
+const _: [(); 16] = [(); std::mem::size_of::<GpuVertex>()];
+const _: [(); 0] = [(); std::mem::offset_of!(GpuVertex, xyz)];
+const _: [(); 6] = [(); std::mem::offset_of!(GpuVertex, shade)];
+const _: [(); 8] = [(); std::mem::offset_of!(GpuVertex, uv)];
+const _: [(); 12] = [(); std::mem::offset_of!(GpuVertex, attributes)];
 
 impl GpuVertex {
     /// A near-clipped polygon shares hclip across both emitted triangles.
-    const POLYGON_HCLIP: u32 = 1 << 16;
+    const POLYGON_HCLIP: u32 = 1 << 14;
 
-    /// Pack `alpha` (0..255, 255 = opaque) and the raw 16-bit `shade` into
-    /// one word (the RuneLite `alphaBias | color` layout with no bias:
-    /// draw order, not depth, resolves overlapping faces).
-    fn pack(alpha: u8, shade: i32) -> u32 {
-        ((alpha as u32) << 24) | (shade as u32 & 0xffff)
+    /// Integral camera-space position, before the shader's exact f32 conversion.
+    pub fn position(&self) -> [i32; 3] {
+        [
+            i32::from(self.xyz[0]),
+            i32::from(self.xyz[1]),
+            i32::from(self.xyz[2]),
+        ]
     }
 
-    /// A flat (untextured) camera-space vertex. `shade` is the raw 16-bit
-    /// colour-table index — the shader converts it via `hslToRgb`.
-    fn new(x: i32, y: i32, z: i32, shade: i32, alpha: u8) -> GpuVertex {
-        GpuVertex {
-            x: x as f32,
-            y: y as f32,
-            z: z as f32,
-            abhsl: Self::pack(alpha, shade),
-            uv_tex: 0,
-            v: 0,
-        }
+    /// Raw colour-table index or textured-face brightness.
+    pub fn shade(&self) -> u16 {
+        self.shade
     }
 
-    /// A textured-face vertex: signed 16-bit `u`/`v` (texture units × 256,
-    /// two's complement in the low half-word; the shader sign-extends) on
-    /// the model texture, the raw 16-bit `shade` for the texel brightness,
-    /// and `tex_id_plus_1` (texture id + 1; `0` would read as flat).
+    /// Opacity: 255 is opaque.
+    pub fn alpha(&self) -> u8 {
+        self.attributes as u8
+    }
+
+    /// Signed texture coordinates in the capture's existing ×256 units.
+    pub fn texture_uv(&self) -> [i16; 2] {
+        self.uv
+    }
+
+    /// Texture layer plus one; zero denotes an untextured face.
+    pub fn texture_id_plus_one(&self) -> u8 {
+        ((self.attributes >> 8) & 0x3f) as u8
+    }
+
+    /// The CPU clipper's horizontal-clip decision for the entire polygon.
+    pub fn polygon_hclip(&self) -> bool {
+        self.attributes & Self::POLYGON_HCLIP != 0
+    }
+
+    /// A flat face keeps the same low 16 shade bits as the CPU colour table.
+    pub(super) fn new(
+        x: i32,
+        y: i32,
+        z: i32,
+        shade: i32,
+        alpha: u8,
+    ) -> Result<GpuVertex, RenderLimit> {
+        Self::textured(x, y, z, 0, 0, shade, alpha, 0)
+    }
+
+    /// Texture coordinates retain their existing low-16-bit wrapping.
+    /// Camera-space positions must fit the compact signed-16-bit fields.
     #[allow(clippy::too_many_arguments)]
     fn textured(
         x: i32,
@@ -5576,16 +6184,35 @@ impl GpuVertex {
         shade: i32,
         alpha: u8,
         tex_id_plus_1: u32,
-    ) -> GpuVertex {
-        GpuVertex {
-            x: x as f32,
-            y: y as f32,
-            z: z as f32,
-            abhsl: Self::pack(alpha, shade),
-            uv_tex: ((u & 0xffff) << 16) | (tex_id_plus_1 & 0xffff),
-            v: v & 0xffff,
-        }
+    ) -> Result<GpuVertex, RenderLimit> {
+        let xyz = [
+            checked_vertex_coordinate(x)?,
+            checked_vertex_coordinate(y)?,
+            checked_vertex_coordinate(z)?,
+        ];
+        debug_assert!(tex_id_plus_1 <= 50);
+        Ok(GpuVertex {
+            xyz,
+            shade: shade as u16,
+            uv: [u as i16, v as i16],
+            attributes: u32::from(alpha) | (tex_id_plus_1 << 8),
+        })
     }
+}
+
+fn checked_vertex_coordinate(value: i32) -> Result<i16, RenderLimit> {
+    i16::try_from(value).map_err(|_| {
+        let maximum = if value < 0 {
+            i16::MIN.unsigned_abs() as usize
+        } else {
+            i16::MAX as usize
+        };
+        RenderLimit::new(
+            RenderResource::VertexCoordinates,
+            value.unsigned_abs() as usize,
+            maximum,
+        )
+    })
 }
 
 /// The GPU scene mesh: every captured triangle in the painter's draw order
@@ -5594,9 +6221,39 @@ impl GpuVertex {
 #[derive(Default)]
 pub struct SceneMesh {
     vertices: Vec<GpuVertex>,
+    budget: Option<ByteBudget>,
+    charge: Option<BudgetCharge>,
 }
 
 impl SceneMesh {
+    fn prepare_budget(&mut self) -> Result<(), RenderLimit> {
+        let budget = RenderBudget::current_resource(RenderResource::Capture);
+        let unchanged = match (&self.budget, &budget) {
+            (Some(old), Some(new)) => old.same_budget(new),
+            (None, None) => true,
+            _ => false,
+        };
+        if !unchanged {
+            self.vertices = Vec::new();
+            self.charge = None;
+        }
+        self.budget = budget;
+        if self.budget.is_some() {
+            reserve_vec(
+                &mut self.vertices,
+                0,
+                &mut self.charge,
+                self.budget.as_ref(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Retained capture payload, distinct from GPU vertex storage.
+    pub fn retained_bytes(&self) -> usize {
+        self.vertices.capacity() * std::mem::size_of::<GpuVertex>()
+    }
+
     /// Texture layers referenced by the mesh submitted for this paint.
     /// This is deliberately a fixed-size set: it neither consumes/copies
     /// the mesh nor materializes CPU texels. Presence establishes submitted
@@ -5604,7 +6261,7 @@ impl SceneMesh {
     pub(crate) fn sampled_texture_ids(&self) -> [bool; 50] {
         let mut sampled = [false; 50];
         for vertex in &self.vertices {
-            let id_plus_one = (vertex.uv_tex & 0xffff) as usize;
+            let id_plus_one = usize::from(vertex.texture_id_plus_one());
             if (1..=50).contains(&id_plus_one) {
                 sampled[id_plus_one - 1] = true;
             }
@@ -5622,8 +6279,80 @@ impl SceneMesh {
         self.vertices.clear();
     }
 
-    fn push(&mut self, v0: GpuVertex, v1: GpuVertex, v2: GpuVertex) {
+    fn push(&mut self, v0: GpuVertex, v1: GpuVertex, v2: GpuVertex) -> Result<(), RenderLimit> {
+        if self.budget.is_some() && self.vertices.capacity() - self.vertices.len() < 3 {
+            reserve_vec(
+                &mut self.vertices,
+                3,
+                &mut self.charge,
+                self.budget.as_ref(),
+            )?;
+        }
         self.vertices.extend([v0, v1, v2]);
+        Ok(())
+    }
+}
+
+struct CaptureWorldScope<'a> {
+    render: &'a mut RenderWorld,
+    world: &'a mut World,
+}
+
+impl Drop for CaptureWorldScope<'_> {
+    fn drop(&mut self) {
+        self.render.remove_sprites(self.world);
+    }
+}
+
+/// Bind a caller-owned mesh only for this capture invocation.
+struct SceneCaptureScope<'a> {
+    pix: &'a mut Pix3DDraw,
+    target: &'a mut SceneMesh,
+    previous: Option<SceneMesh>,
+}
+
+impl<'a> SceneCaptureScope<'a> {
+    fn new(pix: &'a mut Pix3DDraw, target: &'a mut SceneMesh) -> Self {
+        let previous = pix.capture.replace(std::mem::take(target));
+        Self {
+            pix,
+            target,
+            previous,
+        }
+    }
+
+    fn pix(&mut self) -> &mut Pix3DDraw {
+        self.pix
+    }
+}
+
+impl Drop for SceneCaptureScope<'_> {
+    fn drop(&mut self) {
+        *self.target = self.pix.capture.take().expect("capture remains bound");
+        self.pix.capture = self.previous.take();
+    }
+}
+
+/// Temporarily separate capture storage from Pix3D's remaining draw state.
+struct TakenCapture<'a> {
+    pix: &'a mut Pix3DDraw,
+    mesh: Option<SceneMesh>,
+}
+
+impl<'a> TakenCapture<'a> {
+    fn new(pix: &'a mut Pix3DDraw) -> Self {
+        let mesh = pix.capture.take();
+        Self { pix, mesh }
+    }
+
+    fn parts(&mut self) -> (&mut Pix3DDraw, &mut SceneMesh) {
+        (self.pix, self.mesh.as_mut().expect("capture was bound"))
+    }
+}
+
+impl Drop for TakenCapture<'_> {
+    fn drop(&mut self) {
+        self.pix.capture = self.mesh.take();
     }
 }
 
@@ -5802,13 +6531,13 @@ pub(crate) fn capture_model_face(
     abc: [i32; 3],
     view: [(i32, i32, i32); 3],
     pix: &mut Pix3DDraw,
-) {
+) -> Result<(), RenderLimit> {
     let (Some(fca), Some(fcb), Some(fcc)) = (
         &model.face_colour_a,
         &model.face_colour_b,
         &model.face_colour_c,
     ) else {
-        return;
+        return Ok(());
     };
     let render_type = model
         .face_render_type
@@ -5845,7 +6574,7 @@ pub(crate) fn capture_model_face(
     // per-vertex UV is RuneLite's `computeFaceUvs` in model space.
     let textured = if r#type == 2 || r#type == 3 {
         let Some(&tex_id) = model.face_colour.as_ref().and_then(|c| c.get(face)) else {
-            return;
+            return Ok(());
         };
         // RuneLite-faithful (`ModelUploader` stores `faceTexture + 1` and
         // the shader samples the texture array with a clamped id): an
@@ -5909,7 +6638,7 @@ pub(crate) fn capture_model_face(
     };
     let clipped = &clipped[..clipped_len];
     if clipped.len() < 3 || (near_clipped && !face_winding_passes(pix, clipped)) {
-        return;
+        return Ok(());
     }
     // render3ZClip decides hclip for the entire clipped polygon, not for
     // each fan triangle. Keep that decision even if only the fourth point
@@ -5921,27 +6650,27 @@ pub(crate) fn capture_model_face(
             !(0..SCENE_VIEW_W).contains(&x)
         });
     let Some(mesh) = pix.capture.as_mut() else {
-        return;
+        return Ok(());
     };
-    let vertex = |v: &ClipVertex| {
+    let vertex = |v: &ClipVertex| -> Result<GpuVertex, RenderLimit> {
         let mut vertex = match textured {
             Some((tex_id_plus_1, _, _)) => {
-                GpuVertex::textured(v.x, v.y, v.z, v.u, v.v, v.shade, alpha, tex_id_plus_1)
+                GpuVertex::textured(v.x, v.y, v.z, v.u, v.v, v.shade, alpha, tex_id_plus_1)?
             }
-            None => GpuVertex::new(v.x, v.y, v.z, v.shade, alpha),
+            None => GpuVertex::new(v.x, v.y, v.z, v.shade, alpha)?,
         };
         if polygon_hclip {
-            vertex.abhsl |= GpuVertex::POLYGON_HCLIP;
+            vertex.attributes |= GpuVertex::POLYGON_HCLIP;
         }
-        vertex
+        Ok(vertex)
     };
     for i in 1..clipped.len() - 1 {
-        mesh.push(
-            vertex(&clipped[0]),
-            vertex(&clipped[i]),
-            vertex(&clipped[i + 1]),
-        );
+        let v0 = vertex(&clipped[0])?;
+        let v1 = vertex(&clipped[i])?;
+        let v2 = vertex(&clipped[i + 1])?;
+        mesh.push(v0, v1, v2)?;
     }
+    Ok(())
 }
 
 /// The RuneLite projective UV: a point `p`'s (u, v) in the texture plane
@@ -5988,7 +6717,7 @@ fn emit_ground(
     cam_x: &mut [i32; 6],
     cam_y: &mut [i32; 6],
     cam_z: &mut [i32; 6],
-) {
+) -> Result<(), RenderLimit> {
     let vertex_count = ground.vertices();
     for i in 0..vertex_count {
         let mut x = ground.vertex_x[i] - cam.eye_x;
@@ -6013,7 +6742,7 @@ fn emit_ground(
             >> 16;
         y = tmp;
         if z < 50 {
-            return;
+            return Ok(());
         }
         cam_x[i] = x;
         cam_y[i] = y;
@@ -6105,22 +6834,23 @@ fn emit_ground(
             let (u1, v1) = uv(x1 as f32, y1 as f32, z1 as f32);
             let (u2, v2) = uv(x2 as f32, y2 as f32, z2 as f32);
             mesh.push(
-                GpuVertex::textured(x0, y0, z0, u0, v0, colour_a, 255, tex + 1),
-                GpuVertex::textured(x1, y1, z1, u1, v1, colour_b, 255, tex + 1),
-                GpuVertex::textured(x2, y2, z2, u2, v2, colour_c, 255, tex + 1),
-            );
+                GpuVertex::textured(x0, y0, z0, u0, v0, colour_a, 255, tex + 1)?,
+                GpuVertex::textured(x1, y1, z1, u1, v1, colour_b, 255, tex + 1)?,
+                GpuVertex::textured(x2, y2, z2, u2, v2, colour_c, 255, tex + 1)?,
+            )?;
         } else {
             let shade_of = |c: i32| match tex_average {
                 Some(avg) => get_table(avg, c),
                 None => c,
             };
             mesh.push(
-                GpuVertex::new(x0, y0, z0, shade_of(colour_a), 255),
-                GpuVertex::new(x1, y1, z1, shade_of(colour_b), 255),
-                GpuVertex::new(x2, y2, z2, shade_of(colour_c), 255),
-            );
+                GpuVertex::new(x0, y0, z0, shade_of(colour_a), 255)?,
+                GpuVertex::new(x1, y1, z1, shade_of(colour_b), 255)?,
+                GpuVertex::new(x2, y2, z2, shade_of(colour_c), 255)?,
+            )?;
         }
     }
+    Ok(())
 }
 
 /// `renderQuickGround` for the GPU path: the 4-corner quad (two
@@ -6134,7 +6864,7 @@ fn emit_quick_ground(
     level: i32,
     tile_x: i32,
     tile_z: i32,
-) {
+) -> Result<(), RenderLimit> {
     let mut x = [0i32; 4];
     let mut y = [0i32; 4];
     let mut z = [0i32; 4];
@@ -6173,7 +6903,7 @@ fn emit_quick_ground(
             >> 16;
         y[i] = tmp;
         if z[i] < 50 {
-            return;
+            return Ok(());
         }
         sx[i] = pix.origin_x + x[i].wrapping_shl(9).wrapping_div(z[i]);
         sy[i] = pix.origin_y + y[i].wrapping_shl(9).wrapping_div(z[i]);
@@ -6225,16 +6955,16 @@ fn emit_quick_ground(
                 let (u3, v3) = projective_uv(corner(ba), corner(bb), corner(bc), corner(3));
                 let (u1, v1) = projective_uv(corner(ba), corner(bb), corner(bc), corner(1));
                 mesh.push(
-                    GpuVertex::textured(x[2], y[2], z[2], u2, v2, ground.colour_ne, 255, tex + 1),
-                    GpuVertex::textured(x[3], y[3], z[3], u3, v3, ground.colour_nw, 255, tex + 1),
-                    GpuVertex::textured(x[1], y[1], z[1], u1, v1, ground.colour_se, 255, tex + 1),
-                );
+                    GpuVertex::textured(x[2], y[2], z[2], u2, v2, ground.colour_ne, 255, tex + 1)?,
+                    GpuVertex::textured(x[3], y[3], z[3], u3, v3, ground.colour_nw, 255, tex + 1)?,
+                    GpuVertex::textured(x[1], y[1], z[1], u1, v1, ground.colour_se, 255, tex + 1)?,
+                )?;
             } else {
                 mesh.push(
-                    GpuVertex::new(x[2], y[2], z[2], shade_of(ground.colour_ne), 255),
-                    GpuVertex::new(x[3], y[3], z[3], shade_of(ground.colour_nw), 255),
-                    GpuVertex::new(x[1], y[1], z[1], shade_of(ground.colour_se), 255),
-                );
+                    GpuVertex::new(x[2], y[2], z[2], shade_of(ground.colour_ne), 255)?,
+                    GpuVertex::new(x[3], y[3], z[3], shade_of(ground.colour_nw), 255)?,
+                    GpuVertex::new(x[1], y[1], z[1], shade_of(ground.colour_se), 255)?,
+                )?;
             }
         }
     }
@@ -6262,18 +6992,194 @@ fn emit_quick_ground(
                 let (u1, v1) = projective_uv(corner(0), corner(1), corner(3), corner(1));
                 let (u3, v3) = projective_uv(corner(0), corner(1), corner(3), corner(3));
                 mesh.push(
-                    GpuVertex::textured(x[0], y[0], z[0], u0, v0, ground.colour_sw, 255, tex + 1),
-                    GpuVertex::textured(x[1], y[1], z[1], u1, v1, ground.colour_se, 255, tex + 1),
-                    GpuVertex::textured(x[3], y[3], z[3], u3, v3, ground.colour_nw, 255, tex + 1),
-                );
+                    GpuVertex::textured(x[0], y[0], z[0], u0, v0, ground.colour_sw, 255, tex + 1)?,
+                    GpuVertex::textured(x[1], y[1], z[1], u1, v1, ground.colour_se, 255, tex + 1)?,
+                    GpuVertex::textured(x[3], y[3], z[3], u3, v3, ground.colour_nw, 255, tex + 1)?,
+                )?;
             } else {
                 mesh.push(
-                    GpuVertex::new(x[0], y[0], z[0], shade_of(ground.colour_sw), 255),
-                    GpuVertex::new(x[1], y[1], z[1], shade_of(ground.colour_se), 255),
-                    GpuVertex::new(x[3], y[3], z[3], shade_of(ground.colour_nw), 255),
-                );
+                    GpuVertex::new(x[0], y[0], z[0], shade_of(ground.colour_sw), 255)?,
+                    GpuVertex::new(x[1], y[1], z[1], shade_of(ground.colour_se), 255)?,
+                    GpuVertex::new(x[3], y[3], z[3], shade_of(ground.colour_nw), 255)?,
+                )?;
             }
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod compact_vertex_tests {
+    use super::{capture_model_face, GpuVertex, SceneMesh};
+    use crate::dash3d::Model;
+    use crate::graphics::Pix3DDraw;
+    use crate::render::budget::{RenderLimit, RenderResource};
+
+    #[test]
+    fn every_coordinate_uv_and_shade_halfword_round_trips_losslessly() {
+        for bits in 0..=u16::MAX {
+            let signed = i32::from(bits as i16);
+            let opposite = i32::from(!bits as i16);
+            let vertex = GpuVertex::textured(
+                signed,
+                opposite,
+                signed,
+                u32::from(bits) | 0xabcd_0000,
+                u32::from(!bits) | 0x1234_0000,
+                i32::from(bits) | 0x7654_0000,
+                0x95,
+                50,
+            )
+            .unwrap();
+            assert_eq!(vertex.position(), [signed, opposite, signed]);
+            assert_eq!(vertex.texture_uv(), [bits as i16, !bits as i16]);
+            assert_eq!(vertex.shade(), bits);
+            assert_eq!(vertex.alpha(), 0x95);
+            assert_eq!(vertex.texture_id_plus_one(), 50);
+            assert!(!vertex.polygon_hclip());
+            // These are the four words and signed shifts used by WGSL.
+            let words: &[u32] = bytemuck::cast_slice(std::slice::from_ref(&vertex));
+            let low = |word: u32| (word << 16) as i32 >> 16;
+            let high = |word: u32| word as i32 >> 16;
+            assert_eq!(
+                [low(words[0]), high(words[0]), low(words[1])],
+                vertex.position()
+            );
+            assert_eq!(words[1] >> 16, u32::from(bits));
+            assert_eq!([low(words[2]), high(words[2])], [signed, opposite]);
+            assert_eq!(words[3], 0x3295);
+        }
+    }
+
+    #[test]
+    fn every_alpha_texture_and_polygon_flag_combination_is_independent() {
+        for alpha in 0..=u8::MAX {
+            for texture in 0..=50 {
+                for hclip in [false, true] {
+                    let mut vertex = GpuVertex::textured(
+                        -32768, 32767, -1, 0x8000, 0x7fff, 0xbeef, alpha, texture,
+                    )
+                    .unwrap();
+                    if hclip {
+                        vertex.attributes |= GpuVertex::POLYGON_HCLIP;
+                    }
+                    assert_eq!(vertex.position(), [-32768, 32767, -1]);
+                    assert_eq!(vertex.texture_uv(), [-32768, 32767]);
+                    assert_eq!(vertex.shade(), 0xbeef);
+                    assert_eq!(vertex.alpha(), alpha);
+                    assert_eq!(u32::from(vertex.texture_id_plus_one()), texture);
+                    assert_eq!(vertex.polygon_hclip(), hclip);
+                    assert_eq!(vertex.attributes & !0x7fff, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flat_vertices_keep_shade_wrapping_without_texture_or_clip_bits() {
+        for shade in [i32::MIN, -65537, -1, 0, 65535, 65536, i32::MAX] {
+            let vertex = GpuVertex::new(-32768, 0, 32767, shade, 255).unwrap();
+            assert_eq!(vertex.position(), [-32768, 0, 32767]);
+            assert_eq!(vertex.shade(), shade as u16);
+            assert_eq!(vertex.alpha(), 255);
+            assert_eq!(vertex.texture_id_plus_one(), 0);
+            assert_eq!(vertex.texture_uv(), [0, 0]);
+            assert!(!vertex.polygon_hclip());
+        }
+    }
+
+    #[test]
+    fn out_of_range_coordinates_return_bounded_faults_on_every_axis() {
+        let values = [i32::MIN, -32769, -32768, -1, 0, 32767, 32768, i32::MAX];
+        for (axis, axis_name) in ["x", "y", "z"].into_iter().enumerate() {
+            for value in values {
+                let mut position = [0, 0, 50];
+                position[axis] = value;
+                let result =
+                    GpuVertex::textured(position[0], position[1], position[2], 0, 0, 0, 255, 0);
+                if i16::try_from(value).is_ok() {
+                    assert_eq!(
+                        result.unwrap().position(),
+                        position,
+                        "{axis_name}={value} should fit"
+                    );
+                } else {
+                    let error = match result {
+                        Err(error) => error,
+                        Ok(_) => panic!("{axis_name}={value} must not wrap into a vertex"),
+                    };
+                    let maximum = if value < 0 {
+                        i16::MIN.unsigned_abs() as usize
+                    } else {
+                        i16::MAX as usize
+                    };
+                    assert_eq!(
+                        error,
+                        RenderLimit::new(
+                            RenderResource::VertexCoordinates,
+                            value.unsigned_abs() as usize,
+                            maximum,
+                        ),
+                        "{axis_name}={value}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_textured_face_does_not_append_a_partial_triangle() {
+        let model = Model {
+            num_faces: 1,
+            face_colour_a: Some(vec![1]),
+            face_colour_b: Some(vec![2]),
+            face_colour_c: Some(vec![3]),
+            face_render_type: Some(vec![2]),
+            face_colour: Some(vec![7]),
+            ..Model::default()
+        };
+
+        let original = [
+            GpuVertex::new(1, 2, 100, 11, 255).unwrap(),
+            GpuVertex::new(3, 4, 100, 12, 255).unwrap(),
+            GpuVertex::new(5, 6, 100, 13, 255).unwrap(),
+        ];
+        let mut mesh = SceneMesh::default();
+        mesh.push(original[0], original[1], original[2]).unwrap();
+        let mut pix = Pix3DDraw::default();
+        pix.capture = Some(mesh);
+
+        let error = capture_model_face(
+            &model,
+            0,
+            [0, 1, 2],
+            [(32768, 0, 100), (0, 1, 100), (1, 0, 100)],
+            &mut pix,
+        )
+        .expect_err("unrepresentable camera-space position must refuse the face");
+        assert_eq!(
+            error,
+            RenderLimit::new(RenderResource::VertexCoordinates, 32768, 32767)
+        );
+        let fault = crate::render::backend::RenderFault::Budget(error);
+        assert_eq!(
+            fault.to_string(),
+            "compact vertex coordinate magnitude 32768 exceeds signed 16-bit bound 32767"
+        );
+
+        let captured = pix.capture.as_ref().expect("capture mesh remains bound");
+        assert_eq!(captured.vertices().len(), original.len());
+        for (vertex, expected) in captured.vertices().iter().zip(original) {
+            assert_eq!(vertex.position(), expected.position());
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn out_of_range_texture_ids_keep_the_existing_debug_assertion() {
+        assert!(
+            std::panic::catch_unwind(|| GpuVertex::textured(0, 0, 50, 0, 0, 0, 255, 51)).is_err()
+        );
     }
 }
 
@@ -6361,24 +7267,29 @@ mod fill_java_order_tests {
         let cache = Cache::default();
         let mut head = RenderWorld::new();
         assert!(head.occlusion_cycle.is_empty());
-        head.prepare_scene(&mut world, &cache, 0, 64, 0, 64, 0, 0, 128);
+        head.prepare_scene(&mut world, &cache, 0, 64, 0, 64, 0, 0, 128)
+            .unwrap();
         assert_eq!(head.occlusion_cycle.len(), 25);
         let allocation = head.occlusion_cycle.as_ptr();
         let capacity = head.occlusion_cycle.capacity();
         assert!(!head.ground_occluded(&mut world, 0, 0, 0));
         assert_eq!(head.occ_cycle(&world, 0, 0, 0), -head.cycle_no);
         let mut fresh = RenderWorld::new();
-        fresh.prepare_scene(&mut world, &cache, 0, 64, 0, 64, 0, 0, 128);
+        fresh
+            .prepare_scene(&mut world, &cache, 0, 64, 0, 64, 0, 0, 128)
+            .unwrap();
         assert_eq!(fresh.occ_cycle(&world, 0, 0, 0), 0);
         assert_ne!(fresh.occlusion_cycle.as_ptr(), allocation);
         world.reset_map();
-        head.prepare_scene(&mut world, &cache, 0, 64, 0, 64, 0, 0, 128);
+        head.prepare_scene(&mut world, &cache, 0, 64, 0, 64, 0, 0, 128)
+            .unwrap();
         assert_eq!(head.occlusion_cycle.as_ptr(), allocation);
         assert_eq!(head.occlusion_cycle.capacity(), capacity);
         assert!(!head.ground_occluded(&mut world, 0, 0, 0));
         assert_eq!(head.occ_cycle(&world, 0, 0, 0), -head.cycle_no);
         let mut larger = World::new(vec![vec![vec![0; 6]; 6]; 2], 5, 2, 5);
-        head.prepare_scene(&mut larger, &cache, 0, 64, 0, 64, 0, 0, 128);
+        head.prepare_scene(&mut larger, &cache, 0, 64, 0, 64, 0, 0, 128)
+            .unwrap();
         assert_eq!(head.occlusion_cycle.len(), 72);
         assert!(head.occlusion_cycle.iter().all(|&stamp| stamp == 0));
     }
@@ -6405,12 +7316,12 @@ mod fill_java_order_tests {
             point_y: Some(vec![0, 0, -200, -200, 0, 0, -200, -200]),
             point_z: Some(vec![-128, -128, -128, -128, 128, 128, 128, 128]),
             num_faces: 4,
-            ..Default::default()
+            face_vertex_a: Some(vec![0, 0, 4, 4]),
+            face_vertex_b: Some(vec![1, 2, 6, 7]),
+            face_vertex_c: Some(vec![2, 3, 5, 6]),
+            face_colour: Some(vec![SOUTH_SHADE, SOUTH_SHADE, NORTH_SHADE, NORTH_SHADE]),
+            ..Model::default()
         };
-        model.face_vertex_a = Some(vec![0, 0, 4, 4]);
-        model.face_vertex_b = Some(vec![1, 2, 6, 7]);
-        model.face_vertex_c = Some(vec![2, 3, 5, 6]);
-        model.face_colour = Some(vec![SOUTH_SHADE, SOUTH_SHADE, NORTH_SHADE, NORTH_SHADE]);
         model.calculate_normals(64, 768, -50, -10, -50, false);
         model.face_colour_a = Some(vec![SOUTH_SHADE, SOUTH_SHADE, NORTH_SHADE, NORTH_SHADE]);
         model.face_colour_b = Some(vec![SOUTH_SHADE, SOUTH_SHADE, NORTH_SHADE, NORTH_SHADE]);
@@ -6425,14 +7336,14 @@ mod fill_java_order_tests {
             point_y: Some(vec![0, 0, -180, -180]),
             point_z: Some(vec![0, 0, 0, 0]),
             num_faces: 2,
-            ..Default::default()
+            face_vertex_a: Some(vec![0, 0]),
+            face_vertex_b: Some(vec![1, 2]),
+            face_vertex_c: Some(vec![2, 3]),
+            face_colour_a: Some(vec![WALL_SHADE, WALL_SHADE]),
+            face_colour_b: Some(vec![WALL_SHADE, WALL_SHADE]),
+            face_colour_c: Some(vec![WALL_SHADE, WALL_SHADE]),
+            ..Model::default()
         };
-        model.face_vertex_a = Some(vec![0, 0]);
-        model.face_vertex_b = Some(vec![1, 2]);
-        model.face_vertex_c = Some(vec![2, 3]);
-        model.face_colour_a = Some(vec![WALL_SHADE, WALL_SHADE]);
-        model.face_colour_b = Some(vec![WALL_SHADE, WALL_SHADE]);
-        model.face_colour_c = Some(vec![WALL_SHADE, WALL_SHADE]);
         model.calc_bounding_cylinder();
         model
     }
@@ -6498,7 +7409,8 @@ mod fill_java_order_tests {
     ) {
         world.add_scenery(0, x, z, 2000, typecode, 0, width, length, 0, 0, 0, 0, 0);
         let index = world.last_sprite_index().expect("sprite pushed");
-        rw.set_sprite_model(world, index, Some(SceneModel::Model(model)));
+        rw.set_sprite_model(world, index, Some(SceneModel::Model(model.into())))
+            .unwrap();
     }
 
     fn place_wall(
@@ -6515,9 +7427,10 @@ mod fill_java_order_tests {
             0,
             x,
             z,
-            Some(SceneModel::Model(corner_wall_model())),
+            Some(SceneModel::Model(corner_wall_model().into())),
             None,
-        );
+        )
+        .unwrap();
     }
 
     fn render_traced(
@@ -6527,7 +7440,8 @@ mod fill_java_order_tests {
         eye_z: i32,
     ) -> Vec<FillEvent> {
         Pix3D::init_colour_table(0.6);
-        rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+        rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+            .unwrap();
         let mut pix = Pix3DDraw::default();
         let mut map = PixMap::new(512, 334);
         fill_trace::start();
@@ -6547,7 +7461,8 @@ mod fill_java_order_tests {
                 3,
                 0,
                 128,
-            );
+            )
+            .unwrap();
         }
         fill_trace::take()
     }
@@ -6569,7 +7484,8 @@ mod fill_java_order_tests {
         wall_z: i32,
     ) -> Vec<FillEvent> {
         Pix3D::init_colour_table(0.6);
-        rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334);
+        rw.reset_vis_calc(&game_distance_table(), 500, 800, 512, 334)
+            .unwrap();
         let mut pix = Pix3DDraw::default();
         let mut map = PixMap::new(512, 334);
         fill_trace::start();
@@ -6578,7 +7494,8 @@ mod fill_java_order_tests {
             pix.set_render_clipping(&surface);
             pix.trans = 0;
             let cache = Cache::default();
-            rw.prepare_scene(world, &cache, 0, eye_x, 1950, eye_z, 3, 0, 128);
+            rw.prepare_scene(world, &cache, 0, eye_x, 1950, eye_z, 3, 0, 128)
+                .unwrap();
             if let Some(tile) =
                 world.squares[0][closer_x as usize][closer_z as usize].as_deref_mut()
             {
@@ -6592,7 +7509,8 @@ mod fill_java_order_tests {
                 0,
                 (0, wall_x, wall_z),
                 false,
-            );
+            )
+            .expect("the leftover-corner fill stays within its render budget");
         }
         fill_trace::take()
     }
@@ -6671,7 +7589,12 @@ mod fill_java_order_tests {
         let index = world
             .add_dynamic(0, 7 * 128 + 120, 2000, 8 * 128 + 64, 200, 0, 60, false)
             .unwrap();
-        rw.set_sprite_model(&world, index, Some(SceneModel::Model(ns_box_model())));
+        rw.set_sprite_model(
+            &world,
+            index,
+            Some(SceneModel::Model(ns_box_model().into())),
+        )
+        .unwrap();
         place_wall(&mut rw, &mut world, 7, 8, 100, 8);
         let events = render_traced(&mut world, &mut rw, 7 * 128, 6 * 128);
         assert!(
@@ -6725,7 +7648,7 @@ mod fill_java_order_tests {
 mod wall_anim_377_tests {
     use super::*;
     use crate::config::{runtime_377::InterfaceFields377, CacheRevision377};
-    use crate::dash3d::wall::WallModel2State377;
+    use crate::dash3d::wall::WallModel2State;
     use std::sync::Arc;
 
     fn cache_377() -> Cache {
@@ -6768,20 +7691,22 @@ mod wall_anim_377_tests {
     fn r377_non_l_loc_anim_preserves_static_second_wall_model() {
         let cache = cache_377();
         let mut world = wall_world(LocShape::WALL_L);
-        let model2 = Arc::new(Model::default());
+        let model2 = Arc::new(RenderModel::default());
         let mut renderer = RenderWorld::new();
-        renderer.set_wall_model(
-            &world,
-            0,
-            0,
-            0,
-            None,
-            Some(SceneModel::Shared(Arc::clone(&model2))),
-        );
+        renderer
+            .set_wall_model(
+                &world,
+                0,
+                0,
+                0,
+                None,
+                Some(SceneModel::Shared(Arc::clone(&model2))),
+            )
+            .expect("the render budget admits the fixture");
         world
             .get_wall_mut(0, 0, 0)
             .expect("fixture wall")
-            .wall_model2_377 = Some(WallModel2State377 {
+            .wall_model2_state = Some(WallModel2State {
             sequence: None,
             angle: 1,
             h_sw: 10,
@@ -6792,7 +7717,7 @@ mod wall_anim_377_tests {
         });
 
         animate_wall(&mut world, 4, LocShape::WALL_STRAIGHT, 1);
-        match renderer.wall_model2(&world, &cache, 0, 0, 0, 0) {
+        match renderer.wall_model2(&world, &cache, 0, 0, 0, 0).unwrap() {
             Some(SceneModel::Shared(resolved)) => {
                 assert!(Arc::ptr_eq(&model2, resolved));
             }
@@ -6804,7 +7729,7 @@ mod wall_anim_377_tests {
     fn r377_non_l_loc_anim_preserves_materialized_second_animation() {
         let cache = cache_377();
         let mut world = wall_world(LocShape::WALL_STRAIGHT);
-        let state = WallModel2State377 {
+        let state = WallModel2State {
             sequence: Some(7),
             angle: 2,
             h_sw: 11,
@@ -6818,7 +7743,7 @@ mod wall_anim_377_tests {
             wall.anim_seq = 7;
             wall.anim_shape = LocShape::WALL_L;
             wall.anim_angle = 1;
-            wall.wall_model2_377 = Some(state);
+            wall.wall_model2_state = Some(state);
         }
         let prior_model2 = SceneModel::LocAnim(ClientLocAnim::new(
             &cache,
@@ -6834,10 +7759,12 @@ mod wall_anim_377_tests {
             state.start_cycle,
         ));
         let mut renderer = RenderWorld::new();
-        renderer.set_wall_model(&world, 0, 0, 0, None, Some(prior_model2));
+        renderer
+            .set_wall_model(&world, 0, 0, 0, None, Some(prior_model2))
+            .expect("the render budget admits the fixture");
 
         animate_wall(&mut world, 6, LocShape::WALL_STRAIGHT, 3);
-        match renderer.wall_model2(&world, &cache, 120, 0, 0, 0) {
+        match renderer.wall_model2(&world, &cache, 120, 0, 0, 0).unwrap() {
             Some(SceneModel::LocAnim(anim)) => {
                 assert_eq!(anim.anim, Some(7));
                 assert_eq!((anim.shape, anim.angle), (2, 2));
@@ -6857,24 +7784,534 @@ mod wall_anim_377_tests {
     }
 
     #[test]
-    fn r289_non_l_loc_anim_still_clears_second_wall_model() {
+    fn r289_non_l_loc_anim_preserves_static_second_wall_model() {
         let mut cache = Cache::default();
         cache.seqs.resize_with(8, Default::default);
         let mut world = wall_world(LocShape::WALL_L);
         let mut renderer = RenderWorld::new();
-        renderer.set_wall_model(
-            &world,
-            0,
-            0,
-            0,
-            None,
-            Some(SceneModel::Model(Model::default())),
-        );
+        renderer
+            .set_wall_model(
+                &world,
+                0,
+                0,
+                0,
+                None,
+                Some(SceneModel::Model(RenderModel::default())),
+            )
+            .expect("the render budget admits the fixture");
+        world
+            .get_wall_mut(0, 0, 0)
+            .expect("fixture wall")
+            .wall_model2_state = Some(WallModel2State {
+            sequence: None,
+            angle: 1,
+            h_sw: 10,
+            h_se: 20,
+            h_ne: 30,
+            h_nw: 40,
+            start_cycle: 0,
+        });
 
         animate_wall(&mut world, 4, LocShape::WALL_STRAIGHT, 1);
         assert!(
-            renderer.wall_model2(&world, &cache, 0, 0, 0, 0).is_none(),
-            "the legacy resolver keeps clearing model2 on non-2 LOC_ANIM"
+            matches!(
+                renderer.wall_model2(&world, &cache, 0, 0, 0, 0).unwrap(),
+                Some(SceneModel::Model(_))
+            ),
+            "a non-2 LOC_ANIM must not clear the static second wall model"
         );
+    }
+}
+#[cfg(test)]
+mod ground_decor_anim_tests {
+    use super::{RenderWorld, SceneModel};
+    use crate::config::{runtime_377::InterfaceFields377, Cache, CacheRevision377, LocType};
+    use crate::core::world::World;
+
+    fn cache(revision_377: bool) -> Cache {
+        let mut cache = Cache::default();
+        cache.locs.push(LocType {
+            anim: 0,
+            ..LocType::default()
+        });
+        cache.seqs.resize_with(1, Default::default);
+        if revision_377 {
+            cache.revision_377 = Some(Box::new(CacheRevision377 {
+                config: Default::default(),
+                interfaces: InterfaceFields377 {
+                    client_code_layers: Default::default(),
+                    type1_fields: Vec::new(),
+                    null_string_masks: Vec::new(),
+                    initial_overlays: Vec::new(),
+                },
+            }));
+        }
+        cache
+    }
+
+    #[test]
+    fn animated_ground_decoration_uses_placement_angle_for_every_revision() {
+        let placement_angle = 3;
+        for revision_377 in [false, true] {
+            let cache = cache(revision_377);
+            let mut world = World::new(vec![vec![vec![0; 2]; 2]; 1], 1, 1, 1);
+            world.fill_base_level(0);
+            world.set_ground_decor(0, 0, 0, 0, 0, (placement_angle << 6) | 22, 10, 20, 30, 40);
+            let mut renderer = RenderWorld::new();
+
+            match renderer
+                .gd_model(&world, &cache, 0, 0, 0, 0)
+                .expect("ground decoration fits the render budget")
+                .expect("animated ground decoration resolves")
+            {
+                SceneModel::LocAnim(anim) => {
+                    assert_eq!(
+                        anim.angle, placement_angle,
+                        "placement angle must not depend on revision_377={revision_377}"
+                    );
+                    assert_eq!(anim.shape, 22);
+                }
+                _ => panic!("animated ground decoration must use ClientLocAnim"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod budget_capture_tests {
+    use super::*;
+    use crate::graphics::PixMap;
+    use crate::render::budget::RenderBudgetLimits;
+    use crate::test_allocator::ALLOCATION_CALLS;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    fn fixture(capture: usize, misc: usize) -> RenderBudget {
+        RenderBudget::new(RenderBudgetLimits::new(
+            capture, 0, 0, 0, 0, 0, misc, 0, 0, 0, 0, 0, 0,
+        ))
+    }
+
+    fn triangle(mesh: &mut SceneMesh) -> Result<(), RenderLimit> {
+        let vertex = GpuVertex::new(64, 64, 128, 100, 255)?;
+        mesh.push(vertex, vertex, vertex)
+    }
+
+    fn stamp_ground(world: &mut World, shape: i32) {
+        world.set_ground(
+            0, 1, 1, shape, 0, -1, 0, 0, 0, 0, 100, 100, 100, 100, 100, 100, 100, 100, 0, 0,
+        );
+    }
+
+    #[test]
+    fn render_budget_rejects_before_triangle_or_model_allocation() {
+        let budget = fixture(0, 0);
+        let _scope = budget.scope();
+        let mut mesh = SceneMesh::default();
+        mesh.prepare_budget().unwrap();
+        let source = Model {
+            num_points: 3,
+            point_x: Some(vec![0, 64, 0]),
+            point_y: Some(vec![0, 0, 64]),
+            point_z: Some(vec![128, 128, 128]),
+            ..Model::default()
+        };
+        let source_storage = source.point_x.as_ref().unwrap().as_ptr();
+        let mesh_storage = mesh.vertices.as_ptr();
+        let model_budget = budget
+            .for_resource(RenderResource::TempModels)
+            .expect("TempModels is a byte-budget resource");
+        ALLOCATION_CALLS.with(|count| count.set(Some(0)));
+        let triangle_error = triangle(&mut mesh).unwrap_err();
+        let model_error = match source.try_clone_for_render(model_budget) {
+            Err(error) => error,
+            Ok(_) => panic!("the zero model budget must reject before copying"),
+        };
+        let allocations = ALLOCATION_CALLS.with(|count| count.replace(None).unwrap());
+        assert_eq!(
+            allocations, 0,
+            "both typed refusals precede allocator calls"
+        );
+        assert_eq!(triangle_error.resource(), RenderResource::Capture);
+        assert_eq!(model_error.resource(), RenderResource::TempModels);
+        assert_eq!(mesh.vertices.capacity(), 0);
+        assert_eq!(mesh.vertices.as_ptr(), mesh_storage);
+        assert_eq!(source.point_x.as_ref().unwrap().as_ptr(), source_storage);
+        assert_eq!(
+            budget
+                .for_resource(RenderResource::Capture)
+                .expect("Capture is a byte-budget resource")
+                .live(),
+            0
+        );
+        assert_eq!(model_budget.live(), 0);
+    }
+
+    #[test]
+    fn budget_error_and_unwind_restore_capture_storage() {
+        let triangle_bytes = 3 * std::mem::size_of::<GpuVertex>();
+        let budget = fixture(triangle_bytes, 0);
+        let _scope = budget.scope();
+        let mut target = SceneMesh::default();
+        target.prepare_budget().unwrap();
+        triangle(&mut target).unwrap();
+        let target_storage = target.vertices.as_ptr();
+        let mut previous = SceneMesh::default();
+        triangle(&mut previous).unwrap();
+        let previous_storage = previous.vertices.as_ptr();
+        let mut pix = Pix3DDraw::default();
+        pix.capture = Some(previous);
+        {
+            let mut capture = SceneCaptureScope::new(&mut pix, &mut target);
+            let error = triangle(capture.pix().capture.as_mut().unwrap()).unwrap_err();
+            assert_eq!(error.resource(), RenderResource::Capture);
+        }
+        assert_eq!(target.vertices.len(), 3, "no partial triangle");
+        assert_eq!(target.vertices.as_ptr(), target_storage);
+        assert_eq!(
+            pix.capture.as_ref().unwrap().vertices.as_ptr(),
+            previous_storage
+        );
+        assert_eq!(
+            budget
+                .for_resource(RenderResource::Capture)
+                .expect("Capture is a byte-budget resource")
+                .live(),
+            triangle_bytes
+        );
+        let unwind = catch_unwind(AssertUnwindSafe(|| {
+            let mut capture = SceneCaptureScope::new(&mut pix, &mut target);
+            let mut separated = TakenCapture::new(capture.pix());
+            let (_, mesh) = separated.parts();
+            mesh.clear();
+            triangle(mesh).unwrap();
+            panic!("exercise both capture storage guards");
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(target.vertices.as_ptr(), target_storage);
+        assert_eq!(
+            pix.capture.as_ref().unwrap().vertices.as_ptr(),
+            previous_storage
+        );
+
+        let mut world = World::new(vec![vec![vec![0; 5]; 5]], 4, 1, 4);
+        let mut render = RenderWorld::new();
+        let index = world.add_dynamic(0, 192, 0, 192, 1, 0, 0, false).unwrap();
+        render.remove_sprites(&mut world);
+        assert_eq!(
+            world.add_dynamic(0, 192, 0, 192, 1, 0, 0, false),
+            Some(index)
+        );
+        let error = render
+            .capture_scene(
+                &mut world,
+                &mut pix,
+                &Cache::default(),
+                0,
+                64,
+                0,
+                64,
+                0,
+                0,
+                128,
+                &mut target,
+            )
+            .unwrap_err();
+        assert_eq!(error.resource(), RenderResource::HeadMisc);
+        assert_eq!(target.vertices.as_ptr(), target_storage);
+        assert_eq!(
+            pix.capture.as_ref().unwrap().vertices.as_ptr(),
+            previous_storage
+        );
+        assert_eq!(world.dynamic_count(), 0);
+        assert_eq!(world.square(0, 1, 1).unwrap().sprite_count, 0);
+    }
+
+    #[test]
+    fn capture_unwind_cleans_sprites_and_leaves_materialization_pending() {
+        let triangle_bytes = 3 * std::mem::size_of::<GpuVertex>();
+        let budget = fixture(triangle_bytes, usize::MAX);
+        let _scope = budget.scope();
+        let mut world = World::new(vec![vec![vec![0; 5]; 5]], 4, 1, 4);
+        // Invalid internal shape intentionally panics inside the real ground
+        // materializer, after capture storage and transient sprites are bound.
+        stamp_ground(&mut world, 13);
+        let mut render = RenderWorld::new();
+        render.prepare_dynamic_storage(&mut world).unwrap();
+        world.add_dynamic(0, 192, 0, 192, 1, 0, 0, false).unwrap();
+        let mut target = SceneMesh::default();
+        target.prepare_budget().unwrap();
+        triangle(&mut target).unwrap();
+        let storage = target.vertices.as_ptr();
+        let mut pix = Pix3DDraw::default();
+        let unwind = catch_unwind(AssertUnwindSafe(|| {
+            render
+                .capture_scene(
+                    &mut world,
+                    &mut pix,
+                    &Cache::default(),
+                    0,
+                    64,
+                    0,
+                    64,
+                    0,
+                    0,
+                    128,
+                    &mut target,
+                )
+                .unwrap();
+        }));
+        assert!(unwind.is_err());
+        assert!(pix.capture.is_none());
+        assert_eq!(target.vertices.as_ptr(), storage);
+        assert_eq!(world.dynamic_count(), 0);
+        assert_eq!(world.square(0, 1, 1).unwrap().sprite_count, 0);
+        assert!(world.overlay_pending);
+        assert!(world.square(0, 1, 1).unwrap().ground.is_none());
+    }
+
+    #[test]
+    fn overlay_and_dynamic_payloads_are_admitted_before_allocation() {
+        let budget = fixture(0, std::mem::size_of::<crate::dash3d::Ground>() - 1);
+        let _scope = budget.scope();
+        let mut world = World::new(vec![vec![vec![0; 5]; 5]], 4, 1, 4);
+        stamp_ground(&mut world, 4);
+        let mut render = RenderWorld::new();
+        let error = render.materialize_overlay(&mut world).unwrap_err();
+        assert_eq!(error.resource(), RenderResource::HeadMisc);
+        assert!(world.overlay_pending);
+        assert!(world.square(0, 1, 1).unwrap().ground.is_none());
+        assert_eq!(world.render_storage_bytes(), 0);
+        let error = render.prepare_dynamic_storage(&mut world).unwrap_err();
+        assert_eq!(error.resource(), RenderResource::HeadMisc);
+        assert!(world.dynamic_sprites.is_empty());
+        assert_eq!(world.render_storage_bytes(), 0);
+        assert_eq!(
+            budget
+                .for_resource(RenderResource::HeadMisc)
+                .expect("HeadMisc is a byte-budget resource")
+                .live(),
+            0
+        );
+    }
+
+    #[test]
+    fn obj_render_capture_budget_zero_rejects_and_retains_nothing() {
+        const SHADE: i32 = 200 * 128 + 100;
+        Pix3D::init_colour_table(0.6);
+        let budget = fixture(0, 0);
+        let _scope = budget.scope();
+        let mut mesh = SceneMesh::default();
+        mesh.prepare_budget().unwrap();
+        let mut pix = Pix3DDraw::default();
+        pix.trans = 0;
+        pix.capture = Some(mesh);
+        // Front-facing one-face model (a=0, b=2, c=1) on the ground plane;
+        // num_t writes the view-space coordinates the capture reads.
+        let mut model = Model {
+            num_points: 3,
+            point_x: Some(vec![-50, 50, 50]),
+            point_y: Some(vec![-50, -50, 50]),
+            point_z: Some(vec![0, 0, 0]),
+            num_faces: 1,
+            num_t: 1,
+            face_vertex_a: Some(vec![0]),
+            face_vertex_b: Some(vec![2]),
+            face_vertex_c: Some(vec![1]),
+            face_colour_a: Some(vec![SHADE]),
+            face_colour_b: Some(vec![SHADE]),
+            face_colour_c: Some(vec![SHADE]),
+            ..Model::default()
+        };
+        model.calc_bounding_cylinder();
+        let mut map = PixMap::new(512, 334);
+        let mut surface = Pix2D::with_pixels(&mut map.pixels, map.width, map.height);
+        pix.set_render_clipping(&surface);
+        let error = model
+            .obj_render(&mut pix, &mut surface, 0, 0, 0, 0, 0, 0, 512)
+            .expect_err("zero capture budget must reject the obj_render face");
+        assert_eq!(error.resource(), RenderResource::Capture);
+        assert_eq!(
+            budget
+                .for_resource(RenderResource::Capture)
+                .expect("Capture is a byte-budget resource")
+                .live(),
+            0,
+            "the rejected capture must retain no bytes"
+        );
+        assert!(
+            pix.capture.as_ref().unwrap().vertices().is_empty(),
+            "the rejected capture must retain no vertices"
+        );
+    }
+
+    #[test]
+    fn tile_model_boxes_share_one_budget_charge_and_release_on_clear_and_drop() {
+        let tile_bytes = std::mem::size_of::<TileModels>();
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(tile_bytes, 4704);
+
+        let world = World::new(vec![vec![vec![0; 5]; 5]], 4, 1, 4);
+        let mut render = RenderWorld::new();
+        render.slot(&world, 0, 1, 1).unwrap();
+        let index = render.tile_index(&world, 0, 1, 1);
+        render.linked_slot(index).unwrap();
+        assert!(render.tile_model_charge.is_none());
+
+        let expected = 2 * tile_bytes;
+        let refused = fixture(0, expected - 1);
+        let refused_head = refused
+            .for_resource(RenderResource::HeadMisc)
+            .expect("HeadMisc is a byte-budget resource");
+        {
+            let _scope = refused.scope();
+            let error = render.bind_head_budget().unwrap_err();
+            assert_eq!(error.resource(), RenderResource::HeadMisc);
+        }
+        assert!(render.head_misc.is_none());
+        assert!(render.tile_model_charge.is_none());
+        assert_eq!(refused_head.live(), 0);
+
+        let budget = fixture(0, expected);
+        let head = budget
+            .for_resource(RenderResource::HeadMisc)
+            .expect("HeadMisc is a byte-budget resource");
+        {
+            let _scope = budget.scope();
+            render.bind_head_budget().unwrap();
+        }
+        assert_eq!(render.tile_model_charge.as_ref().unwrap().bytes(), expected);
+        assert_eq!(head.live(), expected);
+
+        let retained_before = render.retained_render_bytes().1;
+        render.clear_tile_models();
+        assert_eq!(retained_before - render.retained_render_bytes().1, expected);
+        assert_eq!(head.live(), 0);
+
+        {
+            let _scope = budget.scope();
+            render.slot(&world, 0, 1, 1).unwrap();
+        }
+        assert_eq!(
+            render.tile_model_charge.as_ref().unwrap().bytes(),
+            tile_bytes
+        );
+        drop(render);
+        assert_eq!(head.live(), 0);
+    }
+
+    #[test]
+    fn tile_model_box_budget_refusal_precedes_box_allocation() {
+        let world = World::new(vec![vec![vec![0; 5]; 5]], 4, 1, 4);
+        let mut render = RenderWorld::new();
+        let index = render.tile_index(&world, 0, 1, 1);
+        render.grow_tile_models(index).unwrap();
+        let vector_bytes =
+            render.tile_models.capacity() * std::mem::size_of::<Option<Box<TileModels>>>();
+        let tile_bytes = std::mem::size_of::<TileModels>();
+        let budget = fixture(0, vector_bytes + tile_bytes - 1);
+        let head = budget
+            .for_resource(RenderResource::HeadMisc)
+            .expect("HeadMisc is a byte-budget resource");
+        let _scope = budget.scope();
+
+        ALLOCATION_CALLS.with(|count| count.set(Some(0)));
+        let error = match render.slot(&world, 0, 1, 1) {
+            Err(error) => error,
+            Ok(_) => panic!("tile model must be refused before Box allocation"),
+        };
+        let allocations = ALLOCATION_CALLS.with(|count| count.replace(None).unwrap());
+
+        assert_eq!(error.resource(), RenderResource::HeadMisc);
+        assert_eq!(allocations, 0, "tile admission precedes Box allocation");
+        assert!(render.tile_models[index].is_none());
+        assert!(render.tile_model_charge.is_none());
+        assert_eq!(head.live(), vector_bytes);
+    }
+
+    #[test]
+    fn detached_tile_model_charge_releases_on_unwind() {
+        let world = World::new(vec![vec![vec![0; 5]; 5]], 4, 1, 4);
+        let mut render = RenderWorld::new();
+        let budget = fixture(0, usize::MAX);
+        let head = budget
+            .for_resource(RenderResource::HeadMisc)
+            .expect("HeadMisc is a byte-budget resource");
+        let _scope = budget.scope();
+        render.slot(&world, 0, 1, 1).unwrap();
+        let index = render.tile_index(&world, 0, 1, 1);
+        let tile_bytes = std::mem::size_of::<TileModels>();
+        let before = head.live();
+
+        let unwind = catch_unwind(AssertUnwindSafe(|| {
+            let detached = render.take_tile_model_box(index, false);
+            assert!(detached.tile.is_some());
+            assert!(detached.charge.is_some());
+            panic!("exercise detached tile model cleanup");
+        }));
+
+        assert!(unwind.is_err());
+        assert!(render.tile_models[index].is_none());
+        assert_eq!(render.tile_model_charge.as_ref().unwrap().bytes(), 0);
+        assert_eq!(head.live(), before - tile_bytes);
+    }
+}
+
+/// Fixed render-world capacities and element layouts used by the ignored
+/// full-content census. This is diagnostic-only and does not allocate.
+#[cfg(feature = "render-test-hooks")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderTestContentLayout {
+    pub scene_tiles_per_axis: usize,
+    pub scene_planes: usize,
+    pub max_tile_cache_slots: usize,
+    pub max_dynamic_sprites: usize,
+    pub max_active_occluders: usize,
+    pub max_sprite_buffer: usize,
+    pub visibility_backing_bytes: usize,
+    pub visibility_build_scratch_bytes: usize,
+    pub ground_payload_bytes: usize,
+    pub occlusion_cycle_entries: usize,
+    pub tile_cache_slot_bytes: usize,
+    pub tile_cache_payload_bytes: usize,
+    pub fill_queue_entry_bytes: usize,
+    pub scene_model_entry_bytes: usize,
+    pub sprite_stamp_bytes: usize,
+    pub dynamic_sprite_index_bytes: usize,
+    pub dynamic_sprite_element_bytes: usize,
+    pub dynamic_free_element_bytes: usize,
+    pub world_sprite_element_bytes: usize,
+    pub capture_vertex_bytes: usize,
+    pub max_model_triangles_per_face: usize,
+}
+
+/// Return source-defined fixed render storage limits and exact element sizes.
+#[cfg(feature = "render-test-hooks")]
+pub fn render_test_content_layout() -> RenderTestContentLayout {
+    let scene_tiles_per_axis = crate::dash3d::BuildArea::SIZE as usize;
+    let scene_planes = OCCLUDER_LEVELS;
+    RenderTestContentLayout {
+        scene_tiles_per_axis,
+        scene_planes,
+        max_tile_cache_slots: scene_tiles_per_axis * scene_tiles_per_axis * scene_planes,
+        max_dynamic_sprites: crate::core::world::MAX_DYNAMIC_SPRITES,
+        max_active_occluders: MAX_ACTIVE_OCCLUDERS,
+        max_sprite_buffer: MAX_SPRITE_BUFFER,
+        visibility_backing_bytes: 8 * 32 * VIS_ROW_SIZE * std::mem::size_of::<bool>(),
+        visibility_build_scratch_bytes: 9 * 32 * 53 * 53,
+        ground_payload_bytes: std::mem::size_of::<crate::dash3d::Ground>(),
+        occlusion_cycle_entries: scene_planes
+            * (scene_tiles_per_axis + 1)
+            * (scene_tiles_per_axis + 1),
+        fill_queue_entry_bytes: std::mem::size_of::<(i32, i32, i32, i32)>(),
+        tile_cache_slot_bytes: std::mem::size_of::<Option<Box<TileModels>>>(),
+        tile_cache_payload_bytes: std::mem::size_of::<TileModels>(),
+        scene_model_entry_bytes: std::mem::size_of::<Option<SceneModel>>(),
+        sprite_stamp_bytes: std::mem::size_of::<i32>(),
+        dynamic_sprite_index_bytes: std::mem::size_of::<Option<usize>>(),
+        dynamic_sprite_element_bytes: std::mem::size_of::<Option<usize>>(),
+        dynamic_free_element_bytes: std::mem::size_of::<usize>(),
+        world_sprite_element_bytes: std::mem::size_of::<Option<crate::dash3d::Sprite>>(),
+        capture_vertex_bytes: std::mem::size_of::<GpuVertex>(),
+        max_model_triangles_per_face: 4 - 2,
     }
 }

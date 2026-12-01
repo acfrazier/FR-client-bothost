@@ -1,4 +1,6 @@
-use client::client::Client;
+#[path = "common/isolation.rs"]
+mod isolation;
+
 use client::client::ClientConfig;
 use client::graphics::Pix32;
 use client::io::JagFile;
@@ -10,24 +12,30 @@ fn cache_dir() -> Option<String> {
     if std::path::Path::new(&cache).join("title").is_file() {
         Some(cache)
     } else {
+        eprintln!("SKIP title asset tests: local title pack is missing");
         None
     }
 }
 
-fn client(cache: String) -> Client {
-    Client::new(ClientConfig {
-        host: "127.0.0.1".into(),
-        port: 43594,
-        cache_dir: cache,
-        members: true,
-        lowmem: false,
-    })
+fn client(cache: String) -> isolation::IsolatedClient {
+    isolation::IsolatedClient::with_config_preserving_cache(
+        ClientConfig {
+            host: "127.0.0.1".into(),
+            port: 43594,
+            cache_dir: cache,
+            members: true,
+            lowmem: false,
+        },
+        client::client::ClientRevision::R274,
+        None,
+    )
 }
 
 fn frame_pixels(frame: FrameOutput) -> Vec<i32> {
     match frame {
         FrameOutput::PixMap(map) => map.pixels,
         FrameOutput::Texture(texture) => texture.read_back(),
+        FrameOutput::Refused(fault) => panic!("unscoped title fixture refused: {fault:?}"),
     }
 }
 

@@ -14,6 +14,11 @@ use crate::io::{ClientRevision, JagFile};
 #[path = "media_377.rs"]
 mod media_377;
 pub use media_377::Media377;
+type MediaCell = Mutex<Option<(String, ClientRevision, Arc<Media>)>>;
+// Census must inspect these cells without forcing a first media allocation.
+static PROCESS_MEDIA: OnceLock<MediaCell> = OnceLock::new();
+static EMPTY_MEDIA: OnceLock<Arc<Media>> = OnceLock::new();
+
 /// The process-wide fonts + static media sprites, depacked once from the
 /// first cache dir that drew a frame. Everything here is immutable after
 /// `depack`; the per-head mutable render state (`area_game`, `minimap`,
@@ -97,7 +102,7 @@ pub struct Media {
     pub mapdots2: Option<Pix32>,
     pub mapdots3: Option<Pix32>,
     pub mapdots4: Option<Pix32>,
-    /// `mapscene`/`mapfunction` sprites from client-ts (254-255): the
+    /// Java's 100-slot `mapscene`/`mapfunction` tables:
     /// minimap wall/scene icons.
     pub mapscene: Vec<Option<Pix8>>,
     pub mapfunction: Vec<Option<Pix32>>,
@@ -106,6 +111,123 @@ pub struct Media {
 }
 
 impl Media {
+    /// Actual immutable payload capacities. The Arc allocation is a process
+    /// owner; a renderer only holds a pointer to it.
+    pub(crate) fn retained_storage_bytes(&self) -> usize {
+        use crate::render::budget::vec_capacity_bytes as bytes;
+        let pixels32 = [
+            &self.title_dat,
+            &self.title_dat_flipped,
+            &self.logo,
+            &self.compass,
+            &self.mapedge,
+            &self.mapmarker1,
+            &self.mapmarker2,
+            &self.mapdots1,
+            &self.mapdots2,
+            &self.mapdots3,
+            &self.mapdots4,
+        ]
+        .into_iter()
+        .chain(&self.cross)
+        .chain(&self.hitmarks)
+        .chain(&self.headicons)
+        .chain(&self.mapfunction)
+        .flatten()
+        .map(|pix| bytes(&pix.data))
+        .sum::<usize>();
+        let pixels8 = [
+            &self.titlebox,
+            &self.titlebutton,
+            &self.invback,
+            &self.chatback,
+            &self.backbase1,
+            &self.backbase2,
+            &self.backhmid1,
+            &self.scrollbar1,
+            &self.scrollbar2,
+            &self.redstone1,
+            &self.redstone2,
+            &self.redstone3,
+            &self.redstone1h,
+            &self.redstone2h,
+            &self.redstone1v,
+            &self.redstone2v,
+            &self.redstone3v,
+            &self.redstone1hv,
+            &self.redstone2hv,
+            &self.mapback,
+        ]
+        .into_iter()
+        .chain(&self.sideicons)
+        .chain(&self.mod_icons)
+        .chain(&self.mapscene)
+        .flatten()
+        .chain(&self.runes)
+        .map(|pix| bytes(&pix.data) + bytes(&pix.bpal))
+        .sum::<usize>();
+        let surfaces = [
+            &self.area_backleft1,
+            &self.area_backleft2,
+            &self.area_backright1,
+            &self.area_backright2,
+            &self.area_backtop1,
+            &self.area_backvmid1,
+            &self.area_backvmid2,
+            &self.area_backvmid3,
+            &self.area_backhmid2,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|pix| bytes(&pix.pixels))
+        .sum::<usize>();
+        let fonts = [&self.p11, &self.p12, &self.b12, &self.q8]
+            .into_iter()
+            .flatten()
+            .map(|font| bytes(&font.char_mask) + font.char_mask.iter().map(bytes).sum::<usize>())
+            .sum::<usize>();
+        std::mem::size_of::<Self>()
+            + 2 * std::mem::size_of::<usize>()
+            + pixels32
+            + pixels8
+            + surfaces
+            + fonts
+            + bytes(&self.runes)
+            + bytes(&self.mapscene)
+            + bytes(&self.mapfunction)
+    }
+
+    /// Process retention can outlive every head. This accessor does not
+    /// initialize or decode media, and remains usable after detach.
+    pub fn process_storage_bytes() -> usize {
+        Self::process_storage_bytes_with(None)
+    }
+
+    pub(crate) fn retained_process_storage_bytes(&self) -> usize {
+        Self::process_storage_bytes_with(Some(self))
+    }
+
+    fn process_storage_bytes_with(extra: Option<&Self>) -> usize {
+        let empty = EMPTY_MEDIA.get();
+        let mut counted_extra = extra
+            .is_some_and(|extra| empty.is_some_and(|media| std::ptr::eq(media.as_ref(), extra)));
+        let mut total = empty.map_or(0, |media| media.retained_storage_bytes());
+        if let Some(cell) = PROCESS_MEDIA.get() {
+            let guard = cell.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some((dir, _revision, media)) = guard.as_ref() {
+                total += dir.capacity();
+                counted_extra |= extra.is_some_and(|extra| std::ptr::eq(media.as_ref(), extra));
+                if empty.is_none_or(|empty| !Arc::ptr_eq(empty, media)) {
+                    total += media.retained_storage_bytes();
+                }
+            }
+        }
+        if let Some(extra) = extra.filter(|_| !counted_extra) {
+            total += extra.retained_storage_bytes();
+        }
+        total
+    }
+
     /// All `None`/empty: the placeholder renderers hold before the first
     /// frame depacked the real copy (a never-drawn renderer must not hold
     /// a per-head heap copy).
@@ -162,8 +284,8 @@ impl Media {
             mapdots2: None,
             mapdots3: None,
             mapdots4: None,
-            mapscene: vec![None; 50],
-            mapfunction: vec![None; 50],
+            mapscene: vec![None; 100],
+            mapfunction: vec![None; 100],
             sprites_377: None,
         }
     }
@@ -171,8 +293,7 @@ impl Media {
     /// The shared empty placeholder (process-wide): a renderer that never
     /// drew shares it instead of owning a private copy.
     pub fn shared_empty() -> Arc<Media> {
-        static EMPTY: OnceLock<Arc<Media>> = OnceLock::new();
-        EMPTY.get_or_init(|| Arc::new(Media::empty())).clone()
+        EMPTY_MEDIA.get_or_init(|| Arc::new(Media::empty())).clone()
     }
 
     /// The process copy, keyed by cache dir and explicit revision: the first
@@ -182,9 +303,7 @@ impl Media {
     /// temp dirs) gets its own copy per dir instead of poisoning the
     /// shared cell with the first dir's decode.
     pub fn process(cache_dir: &str, revision: ClientRevision) -> Arc<Media> {
-        type MediaCell = Mutex<Option<(String, ClientRevision, Arc<Media>)>>;
-        static MEDIA: OnceLock<MediaCell> = OnceLock::new();
-        let cell = MEDIA.get_or_init(|| Mutex::new(None));
+        let cell = PROCESS_MEDIA.get_or_init(|| Mutex::new(None));
         let mut guard = cell.lock().unwrap();
         if let Some((dir, loaded_revision, media)) = &*guard {
             if dir == cache_dir && *loaded_revision == revision {
@@ -327,12 +446,17 @@ impl Media {
             if revision.is_377() {
                 media.sprites_377 = Some(Media377::depack(&jag));
             } else {
-                // Keep the pre-existing 274/289 table shape and load counts.
-                for i in 0..50 {
-                    media.mapscene[i] = Pix8::depack(&jag, "mapscene", i as i32);
+                for (i, slot) in media.mapscene.iter_mut().enumerate() {
+                    let Some(sprite) = Pix8::depack(&jag, "mapscene", i as i32) else {
+                        break;
+                    };
+                    *slot = Some(sprite);
                 }
-                for i in 0..50 {
-                    media.mapfunction[i] = Pix32::depack(&jag, "mapfunction", i as i32);
+                for (i, slot) in media.mapfunction.iter_mut().enumerate() {
+                    let Some(sprite) = Pix32::depack(&jag, "mapfunction", i as i32) else {
+                        break;
+                    };
+                    *slot = Some(sprite);
                 }
             }
 
@@ -365,5 +489,52 @@ impl Media {
         let mut surface = Pix2D::with_pixels(&mut area.pixels, area.width, area.height);
         sprite.quick_plot_sprite(&mut surface, 0, 0);
         Some(area)
+    }
+}
+
+#[cfg(test)]
+mod fidelity_tests {
+    use super::*;
+    use crate::io::synthetic_jag;
+
+    #[test]
+    fn fidelity_b10_legacy_loads_high_map_icons_and_retains_empty_tail() {
+        for count in [3, 51, 100, 101] {
+            let mut index = vec![0, 1, 0, 1, 2, 0x12, 0x34, 0x56];
+            for _ in 0..count {
+                index.extend([0, 0, 0, 1, 0, 1, 0]);
+            }
+            let mut data = vec![0, 0];
+            data.extend(std::iter::repeat_n(1, count));
+            let jag = synthetic_jag(&[
+                ("index.dat", &index),
+                ("mapscene.dat", &data),
+                ("mapfunction.dat", &data),
+            ]);
+            let dir =
+                std::env::temp_dir().join(format!("fidelity-b10-{}-{count}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("media"), jag).unwrap();
+            for revision in [ClientRevision::R274, ClientRevision::R289] {
+                let media = Media::depack(dir.to_str().unwrap(), revision);
+                assert_eq!(media.mapscene.len(), 100);
+                assert_eq!(media.mapfunction.len(), 100);
+                let slot_bytes = std::mem::size_of_val(media.mapscene.as_slice())
+                    + std::mem::size_of_val(media.mapfunction.as_slice());
+                assert!(slot_bytes <= 20_160, "shared slots retain 5% headroom");
+                println!("Shared map-icon table bytes: {slot_bytes}");
+                assert_eq!(media.mapscene.iter().flatten().count(), count.min(100));
+                assert_eq!(media.mapfunction.iter().flatten().count(), count.min(100));
+                assert_eq!(
+                    media.mapscene[count.min(100) - 1].as_ref().unwrap().data,
+                    [1]
+                );
+                assert_eq!(
+                    media.mapfunction[count.min(100) - 1].as_ref().unwrap().data,
+                    [0x123456]
+                );
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 }

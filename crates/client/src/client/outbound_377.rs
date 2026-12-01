@@ -299,9 +299,9 @@ impl Client {
         }
     }
 
-    /// Reset the Java input fields and menu counters after cold login acceptance.
+    /// Reset the Java input fields after cold login acceptance.
     ///
-    /// Java: `Client.java:2742-2746,2761-2762,2821-2841`.
+    /// Java: `Client.java:2742-2746,2761-2762`.
     pub(crate) fn cold_login_input_377(&mut self) {
         self.outbound.r377_mut().last_click_time = 0;
         self.outbound.r377_mut().duplicates = 0;
@@ -311,16 +311,6 @@ impl Client {
         if let Some(shared) = &self.shell.mouse_samples {
             shared.lock().unwrap().samples.clear();
         }
-        self.oplogic1 = 0;
-        self.oplogic2 = 0;
-        self.oplogic3 = 0;
-        self.oplogic4 = 0;
-        self.oplogic5 = 0;
-        self.oplogic6 = 0;
-        self.oplogic7 = 0;
-        self.oplogic8 = 0;
-        self.oplogic9 = 0;
-        self.in_multizone = 0;
     }
 
     fn mouse_packet_377(&mut self) {
@@ -1237,17 +1227,59 @@ pub(crate) fn close_modal_377(packet: &mut Packet) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn login_wrappers_match_original_java_packet_bytes() {
+        let expected: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/revision_377/wire.json"))
+                .unwrap();
+        let mut block = Packet::alloc(1);
+        write_login_block(
+            &mut block,
+            [1, 2, 0x1234_5678, -1],
+            0x7654_3210,
+            "alice",
+            "test",
+        );
+        block.rsaenc(
+            &((num_bigint::BigUint::from(1u32) << 512usize) - num_bigint::BigUint::from(1u32)),
+            &num_bigint::BigUint::from(1u32),
+        );
+        for reconnect in [false, true] {
+            let mut wrapper = Packet::alloc(1);
+            write_login_wrapper(
+                &mut wrapper,
+                reconnect,
+                reconnect,
+                &std::array::from_fn(|i| 0x1020_3040 + i as i32),
+                &block,
+            );
+            let expected_hex = expected["wrappers"][usize::from(reconnect)]
+                .as_str()
+                .unwrap();
+            assert_eq!(expected_hex.len(), wrapper.pos * 2);
+            for (&actual, pair) in wrapper.data()[..wrapper.pos]
+                .iter()
+                .zip(expected_hex.as_bytes().as_chunks::<2>().0)
+            {
+                let expected = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
     use super::super::{ClientConfig, ClientNpc, ClientPlayer, MiniMenuAction};
     use crate::config::if_type::{ComponentType, IfType, IfTypeMut};
     use crate::dash3d::LocShape;
     use crate::io::{ClientProt, ClientRevision};
 
-    fn client_with_revision(revision: ClientRevision) -> Client {
-        Client::new_with_revision(
+    fn client_with_revision(
+        revision: ClientRevision,
+    ) -> crate::client::test_support::IsolatedClient {
+        crate::client::test_support::isolated_client_handle(
             ClientConfig {
-                host: "127.0.0.1".into(),
-                port: 43594,
-                cache_dir: ".r377-test-cache".into(),
+                host: String::new(),
+                port: 0,
+                cache_dir: String::new(),
                 members: true,
                 lowmem: false,
             },
@@ -1276,7 +1308,7 @@ mod tests {
         b: i32,
         c: i32,
         prepare: impl FnOnce(&mut Client),
-    ) -> Client {
+    ) -> crate::client::test_support::IsolatedClient {
         let mut client = client_with_revision(ClientRevision::R377);
         prepare(&mut client);
         set_menu_action(&mut client, action, a, b, c);
@@ -2262,7 +2294,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_anticheat_cold_login_resets_all_shared_counters() {
+    fn input_reset_leaves_shared_cold_login_counters_to_acceptance() {
         let mut client = client_with_revision(ClientRevision::R377);
         client.oplogic1 = 119;
         client.oplogic2 = 61;
@@ -2274,6 +2306,8 @@ mod tests {
         client.oplogic8 = 8;
         client.oplogic9 = 9;
         client.in_multizone = 1;
+        client.shell.focused = false;
+        client.shell.idle_cycles = 7;
         client.cold_login_input_377();
         assert_eq!(
             [
@@ -2287,9 +2321,13 @@ mod tests {
                 client.oplogic8,
                 client.oplogic9,
             ],
-            [0; 9]
+            [119, 61, 142, 83, 114, 6, 7, 8, 9]
         );
-        assert_eq!(client.in_multizone, 0);
+        assert_eq!(client.in_multizone, 1);
+        assert!(client.shell.focused);
+        assert_eq!(client.shell.idle_cycles, 0);
+        // The actual response-2 reset is shared by all revisions and covered
+        // by the real relog handshakes in tests/fidelity_b7.rs.
     }
 
     #[test]
@@ -2465,11 +2503,11 @@ mod tests {
         use super::super::{ClientConfig, MiniMenuAction};
         use crate::io::ClientRevision;
 
-        let mut client = Client::new_with_revision(
+        let (mut client, _environment) = crate::client::test_support::isolated_client(
             ClientConfig {
-                host: "127.0.0.1".into(),
-                port: 43594,
-                cache_dir: "/tmp".into(),
+                host: String::new(),
+                port: 0,
+                cache_dir: String::new(),
                 members: true,
                 lowmem: false,
             },
@@ -2503,11 +2541,11 @@ mod tests {
         use super::super::{ClientConfig, MiniMenuAction};
         use crate::io::ClientRevision;
 
-        let mut client = Client::new_with_revision(
+        let (mut client, _environment) = crate::client::test_support::isolated_client(
             ClientConfig {
-                host: "127.0.0.1".into(),
-                port: 43594,
-                cache_dir: "/tmp".into(),
+                host: String::new(),
+                port: 0,
+                cache_dir: String::new(),
                 members: true,
                 lowmem: false,
             },

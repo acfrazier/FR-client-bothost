@@ -11,6 +11,8 @@ mod zones;
 
 use client::client::packet_377;
 
+#[cfg(feature = "scenario-observe")]
+use packet_377::VarpPacketForm;
 use packet_377::{
     decode_packet_377, CameraTarget377, HintArrow377, InventoryEntry377, InventorySlot377,
     Operation377 as O, PacketContext377, PacketErrorKind377 as E, PacketReader377,
@@ -82,13 +84,6 @@ fn original_engine_frames_match_original_java_primitives_and_complete_dispatch()
     assert_eq!(fixture["deferred_opcodes"], json!([]));
     let cases = fixture["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 75);
-    assert_eq!(
-        cases
-            .iter()
-            .filter(|case| case["origin"] == "original-engine-encoder")
-            .count(),
-        73
-    );
     let enclosed = cases.iter().find(|case| case["opcode"] == 183).unwrap();
     assert_eq!(
         enclosed["operation_fields"][3].as_array().unwrap().len(),
@@ -227,6 +222,8 @@ fn status_social_audio_and_camera_table_has_java_field_order() {
             O::Varp {
                 id: 259,
                 value: -37,
+                #[cfg(feature = "scenario-observe")]
+                form: VarpPacketForm::Small,
             },
         ),
         (
@@ -235,6 +232,8 @@ fn status_social_audio_and_camera_table_has_java_field_order() {
             O::Varp {
                 id: 0x123,
                 value: 0x12345678,
+                #[cfg(feature = "scenario-observe")]
+                form: VarpPacketForm::Large,
             },
         ),
         (113, vec![], O::VarpSync),

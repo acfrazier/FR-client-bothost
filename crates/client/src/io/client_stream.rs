@@ -1746,6 +1746,16 @@ pub fn connect_ws_plain(host: &str, port: u16) -> io::Result<ClientStream> {
 }
 
 #[cfg(test)]
+impl ClientStream {
+    pub(super) fn fail_next_tcp_write_for_test(&mut self) {
+        let Inner::Tcp(t) = &self.inner else {
+            panic!("TCP writer failure requires a TCP stream");
+        };
+        t.shared.lock().unwrap().ioerror = true;
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::client::client::{SessionExitReason, SERVER_TIMEOUT};
@@ -2076,19 +2086,18 @@ mod tests {
         let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_addr = closed_listener.local_addr().unwrap();
         drop(closed_listener);
-        let mut client = Client::new_with_revision(
-            ClientConfig {
-                host: closed_addr.ip().to_string(),
-                port: closed_addr.port(),
-                cache_dir: std::env::temp_dir()
-                    .join(format!("ws-close-{}", std::process::id()))
-                    .to_string_lossy()
-                    .into_owned(),
-                members: true,
-                lowmem: true,
-            },
-            ClientRevision::R289,
-        );
+        let (mut client, _environment) =
+            crate::client::test_support::isolated_client_with_game_server(
+                ClientConfig {
+                    host: String::new(),
+                    port: 0,
+                    cache_dir: String::new(),
+                    members: true,
+                    lowmem: true,
+                },
+                ClientRevision::R289,
+                Some(closed_addr),
+            );
         client.stream = Some(connect_ws_plain(&addr.ip().to_string(), addr.port()).unwrap());
         client.ingame = true;
         client.ptype = -1;
@@ -2117,19 +2126,18 @@ mod tests {
         let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_addr = closed_listener.local_addr().unwrap();
         drop(closed_listener);
-        let mut client = Client::new_with_revision(
-            ClientConfig {
-                host: closed_addr.ip().to_string(),
-                port: closed_addr.port(),
-                cache_dir: std::env::temp_dir()
-                    .join(format!("ws-protocol-{}", std::process::id()))
-                    .to_string_lossy()
-                    .into_owned(),
-                members: true,
-                lowmem: true,
-            },
-            ClientRevision::R289,
-        );
+        let (mut client, _environment) =
+            crate::client::test_support::isolated_client_with_game_server(
+                ClientConfig {
+                    host: String::new(),
+                    port: 0,
+                    cache_dir: String::new(),
+                    members: true,
+                    lowmem: true,
+                },
+                ClientRevision::R289,
+                Some(closed_addr),
+            );
         client.stream = Some(connect_ws_plain(&addr.ip().to_string(), addr.port()).unwrap());
         client.ingame = true;
         client.ptype = -1;
@@ -2277,13 +2285,16 @@ mod tests {
                 thread::sleep(Duration::from_millis(20));
             }
         });
-        let mut client = Client::new(ClientConfig {
-            host: "127.0.0.1".into(),
-            port: 1,
-            cache_dir: "/tmp".into(),
-            members: true,
-            lowmem: true,
-        });
+        let (mut client, _environment) = crate::client::test_support::isolated_client(
+            ClientConfig {
+                host: String::new(),
+                port: 0,
+                cache_dir: String::new(),
+                members: true,
+                lowmem: true,
+            },
+            crate::io::ClientRevision::R274,
+        );
         client.stream = Some(connect_ws_plain(&addr.ip().to_string(), addr.port()).unwrap());
         client.baton = true;
         let started = std::time::Instant::now();

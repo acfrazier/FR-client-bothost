@@ -5,6 +5,9 @@
 // first frame depacked the real copy from the cache. This binary runs in
 // its own process (each `tests/` file is a separate binary), so the
 // process-wide `Media` OnceLock cannot race the other draw tests.
+
+#[path = "common/isolation.rs"]
+mod isolation;
 use client::render::Renderer;
 use std::sync::Arc;
 
@@ -22,10 +25,10 @@ fn renderers_share_one_media_arc() {
 fn renderers_that_drew_share_the_depacked_media_arc() {
     let mut a = Renderer::new_prefer(false, false);
     let mut b = Renderer::new_prefer(false, false);
-    let mut c = client::client::Client::new(client::client::ClientConfig {
+    let mut c = isolation::IsolatedClient::with_default_config(client::client::ClientConfig {
         host: "127.0.0.1".into(),
         port: 43594,
-        cache_dir: "/tmp".into(),
+        cache_dir: String::new(),
         members: true,
         lowmem: false,
     });

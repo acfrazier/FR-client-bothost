@@ -13,6 +13,7 @@
 //! zero through a full login + build + sim run.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -25,8 +26,14 @@ use crate::client::client_build::ClientBuild;
 use crate::client::client_draw::get_av_h;
 use crate::client::config::ClientConfig;
 use crate::client::game_shell::GameShell;
+use crate::client::http_reply::{
+    reply_body, tls_connector, BodyProof, ReplyEnd, LOGIN_MODULUS_DIGITS,
+};
 use crate::client::login_error::{LoginError, LoginStage, LoginTransportError};
 use crate::client::mini_menu_action::MiniMenuAction;
+use crate::client::packet_377::rebuild_377::Rebuild377;
+#[cfg(feature = "scenario-observe")]
+use crate::client::packet_377::VarpPacketForm;
 use crate::client::skill::Skill;
 use crate::config::if_type::{
     default_mut, ButtonType, ComponentType, IfType, IfTypeMut, IfTypeOwned, IfTypeView,
@@ -58,15 +65,21 @@ use crate::util::JString;
 use crate::wordfilter::{WordFilter, WordPack};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// Downstream crates (Fairy Ring) match on this: a new kind of failure must not break them.
+#[non_exhaustive]
 pub enum AssetFetchError {
     Connection,
     Checksum,
+    /// The response ended before the body was whole: shorter than its
+    /// `Content-Length`, or cut by a broken connection with no length and
+    /// no check of its own to show it whole. A failure of the connection.
+    Incomplete,
 }
 
 impl AssetFetchError {
     pub fn message(self) -> &'static str {
         match self {
-            Self::Connection => "connection problem",
+            Self::Connection | Self::Incomplete => "connection problem",
             Self::Checksum => "checksum problem",
         }
     }
@@ -1052,6 +1065,16 @@ pub struct Client {
     main_modal_packet_state: MainModalPacketState,
     local_animation_update: Option<LocalAnimationUpdate>,
     packet_observation: u64,
+    #[cfg(feature = "scenario-observe")]
+    pub(super) decoded_domain_observer: Option<Box<super::scenario_observe::DecodedDomainObserver>>,
+    #[cfg(feature = "scenario-observe")]
+    pub(super) decoded_domain_source_serial: u64,
+    #[cfg(feature = "scenario-observe")]
+    pub(super) decoded_domain_application_serial: u64,
+    #[cfg(feature = "scenario-observe")]
+    pub(super) decoded_domain_current_application_serial: u64,
+    #[cfg(feature = "scenario-observe")]
+    pub(super) decoded_domain_counter_overflowed: bool,
     session_profile: Option<Arc<ClientSessionProfile>>,
     transport: crate::Transport,
     cheat_admission: CheatAdmission,
@@ -1086,6 +1109,8 @@ pub struct Client {
     /// Retained nav-debug facts from the host, projected by the wgpu scene
     /// stage. `None` for a skip-paint slot or CpuPix3D renderer.
     pub nav_debug_paint: Option<NavDebugPaint>,
+    nav_debug_charge: Option<crate::render::budget::BudgetCharge>,
+    nav_debug_limit: Option<crate::render::budget::RenderLimit>,
     /// Changes whenever the host replaces or clears [`Self::nav_debug_paint`].
     /// The GPU projection cache keys on this rather than hashing the paint.
     nav_debug_paint_generation: u64,
@@ -1182,6 +1207,9 @@ pub struct Client {
     /// played by `music_tick` once the current song has faded out to the
     /// floor.
     pub midi_pending: Option<(Vec<u8>, i32)>,
+    /// The backend holds a song until the host's background SoundFont load
+    /// finishes (`sound::preload_sound_font_async`); `music_tick` starts it.
+    pub midi_deferred: bool,
     /// True once the first song/jingle has been handed to the backend; the
     /// first song plays immediately (Java first-song short-circuit), later
     /// zone-song changes fade the current song out first.
@@ -1256,7 +1284,7 @@ pub struct Client {
     pub oplogic8: i32,
     pub oplogic9: i32,
     pub cyclelogic2: i32,
-    pub(crate) cyclelogic7_289: i32,
+    pub(crate) cyclelogic7_legacy: i32,
     pub(crate) outbound: OutboundState,
     /// `Client.cyclelogic6` from client-ts (a TS static, instance here):
     /// anticheat counter sent with `ANTICHEAT_CYCLELOGIC6` from
@@ -1296,6 +1324,8 @@ pub struct Client {
     pub map_build_location_file: Vec<i32>,
     pub map_build_ground_data: Vec<Option<Vec<u8>>>,
     pub map_build_location_data: Vec<Option<Vec<u8>>>,
+    /// Only opcode 53 retains a template grid; ordinary clients allocate none.
+    map_build_region_377: Option<Rebuild377>,
 
     pub use_mode: i32,
     pub target_mode: i32,
@@ -1320,6 +1350,9 @@ pub struct Client {
     /// The open main modal (Java `mainModalId`), set by the report-abuse
     /// button in `chat_mode_loop` and cleared by `close_modal` (-1 none).
     pub main_modal_id: i32,
+    /// Java 377 fullscreen main and overlay layers; -1 means closed.
+    pub fullscreen_interface_id_0: i32,
+    pub fullscreen_interface_id_1: i32,
     /// `mainOverlayId` (TS): the interface drawn above the game view,
     /// written by `IF_OPENOVERLAY` (-1 none).
     pub main_overlay_id: i32,
@@ -1574,6 +1607,8 @@ pub struct Client {
     pub members_warning: i32,
     pub welcome_interface_id: i32,
     pub last_login_dns_display: Option<String>,
+    /// Complete revision-377 LAST_LOGIN_INFO, without synchronous DNS.
+    pub last_login_377: Option<crate::client::packet_377::LastLogin377>,
     pub private_message_ids: [i32; 100],
     pub private_message_count: i32,
     pub node_id: i32,
@@ -1643,6 +1678,9 @@ pub struct Client {
     /// after every applied packet so the host can tell which world slices
     /// changed since its last poll.
     pub gens: ClientGens,
+    /// Monotonic count of applied local-player `PLAYER_INFO` Teleport events.
+    /// The host uses it to fence measurements without inferring from tile distance.
+    pub local_player_teleport_watermark: u64,
     /// Generation watermark at the most recent successful login grant.
     /// A packet drain can straddle a reconnect, so its beginning/end alone
     /// cannot identify which decoded updates belong to the new connection.
@@ -1826,6 +1864,24 @@ impl Client {
         self.revision
     }
 
+    /// The revision-377 fullscreen main layer, or -1 when closed.
+    pub fn fullscreen_interface_id(&self) -> i32 {
+        self.fullscreen_interface_id_0
+    }
+
+    /// Java 377 Client.java:5696-5707 stretches only fullscreen layer roots.
+    pub(crate) fn interface_layer_size(&self, id: i32, width: i32, height: i32) -> (i32, i32) {
+        if self.revision.is_377()
+            && (id == self.fullscreen_interface_id_0 || id == self.fullscreen_interface_id_1)
+            && width == 512
+            && height == 334
+        {
+            (APPLET_W, APPLET_H)
+        } else {
+            (width, height)
+        }
+    }
+
     /// Packet-family generations immediately after the last successful
     /// login/reconnect grant, before any packets on that connection apply.
     pub fn session_start_gens(&self) -> ClientGens {
@@ -1864,6 +1920,8 @@ impl Client {
         state.full_generation = state.full_generation.wrapping_add(1);
         state.transmitting = true;
         state.full_observation = observation;
+        #[cfg(feature = "scenario-observe")]
+        self.observe_decoded_inventory_full(component);
     }
 
     fn observe_inventory_partial(&mut self, component: i32) {
@@ -1878,6 +1936,8 @@ impl Client {
         let state = self.inventory_packet_states.entry(component).or_default();
         state.generation = state.generation.wrapping_add(1);
         state.transmitting = false;
+        #[cfg(feature = "scenario-observe")]
+        self.observe_decoded_inventory_stop(component);
     }
 
     fn observe_main_modal_open(&mut self) {
@@ -2092,8 +2152,6 @@ impl Client {
         let mut client = Client {
             shell: {
                 let mut shell = GameShell::new();
-                shell.telemetry_289 =
-                    construction.revision.is_289() || construction.revision.is_377();
                 shell.ground_trace =
                     super::ground_trace_289::GroundTrace::from_env(construction.revision.is_289());
                 if construction.revision.is_289() {
@@ -2110,6 +2168,16 @@ impl Client {
             main_modal_packet_state: MainModalPacketState::default(),
             local_animation_update: None,
             packet_observation: 0,
+            #[cfg(feature = "scenario-observe")]
+            decoded_domain_observer: None,
+            #[cfg(feature = "scenario-observe")]
+            decoded_domain_source_serial: 0,
+            #[cfg(feature = "scenario-observe")]
+            decoded_domain_application_serial: 0,
+            #[cfg(feature = "scenario-observe")]
+            decoded_domain_current_application_serial: 0,
+            #[cfg(feature = "scenario-observe")]
+            decoded_domain_counter_overflowed: false,
             session_profile: construction.session_profile,
             transport,
             cheat_admission: CheatAdmission::Denied,
@@ -2122,6 +2190,8 @@ impl Client {
             ingame: false,
             draw: false,
             nav_debug_paint: None,
+            nav_debug_charge: None,
+            nav_debug_limit: None,
             nav_debug_paint_generation: 0,
             nav_debug_drawable: false,
             journal_paint_hidden: false,
@@ -2182,6 +2252,7 @@ impl Client {
             midi_volume: 0,
             midi,
             midi_pending: None,
+            midi_deferred: false,
             midi_playing: false,
             fade: Arc::new(Mutex::new(Fade::new())),
             waves: Arc::new(Mutex::new(WavePlayback::new())),
@@ -2228,12 +2299,12 @@ impl Client {
             oplogic8: 0,
             oplogic9: 0,
             cyclelogic2: 0,
-            cyclelogic7_289: 0,
+            cyclelogic7_legacy: 0,
             outbound: OutboundState::new(construction.revision),
             cyclelogic6: 0,
             report_abuse_input: String::new(),
             report_abuse_mute_option: false,
-            report_abuse_com_id: 0,
+            report_abuse_com_id: -1,
 
             dir_map: vec![0; BUILD_AREA_TILES],
             dist_map: vec![0; BUILD_AREA_TILES],
@@ -2257,6 +2328,7 @@ impl Client {
             map_build_location_file: Vec::new(),
             map_build_ground_data: Vec::new(),
             map_build_location_data: Vec::new(),
+            map_build_region_377: None,
 
             use_mode: 0,
             target_mode: 0,
@@ -2269,6 +2341,8 @@ impl Client {
             side_modal_id: -1,
             chat_modal_id: -1,
             main_modal_id: -1,
+            fullscreen_interface_id_0: -1,
+            fullscreen_interface_id_1: -1,
             main_overlay_id: -1,
             tut_com_id: -1,
             tut_com_message: None,
@@ -2414,6 +2488,7 @@ impl Client {
             members_warning: 0,
             welcome_interface_id: -1,
             last_login_dns_display: None,
+            last_login_377: None,
             private_message_ids: [0; 100],
             private_message_count: 0,
             node_id: 10,
@@ -2440,6 +2515,7 @@ impl Client {
             last_outbound: Instant::now(),
             error_loading: construction.error_loading,
             gens: ClientGens::default(),
+            local_player_teleport_watermark: 0,
             session_start_gens: ClientGens::default(),
             login_uid: login_uid(),
         };
@@ -2611,9 +2687,17 @@ impl Client {
 
     /// HTTP/1.0 `GET {path}` returning the response body, headers split on
     /// `\r\n\r\n` (client-ts `getJagChecksums`/`getJagFile` fetch the same
-    /// way). `None` on connect/read failure or a bodyless response.
-    fn http_get(host: &str, port: u16, path: &str) -> Option<Vec<u8>> {
-        Self::http_get_plain(host, port, path)
+    /// way). `proof` is what shows a body whole when it has no
+    /// `Content-Length` and the connection breaks at its end; see
+    /// [`reply_body`]. `Err` on connect/read failure, a bodyless response or
+    /// a body that is not whole.
+    fn http_get(
+        host: &str,
+        port: u16,
+        path: &str,
+        proof: BodyProof,
+    ) -> Result<Vec<u8>, AssetFetchError> {
+        Self::http_get_plain(host, port, path, proof)
     }
 
     fn http_get_for(
@@ -2621,8 +2705,9 @@ impl Client {
         host: &str,
         port: u16,
         path: &str,
-    ) -> Option<Vec<u8>> {
-        Self::http_get_to(transport, host, (host, port), path)
+        proof: BodyProof,
+    ) -> Result<Vec<u8>, AssetFetchError> {
+        Self::http_get_to(transport, host, (host, port), path, proof)
     }
 
     /// [`Self::http_get_for`] that connects to `target`; `host` names the
@@ -2632,30 +2717,53 @@ impl Client {
         host: &str,
         target: impl std::net::ToSocketAddrs,
         path: &str,
-    ) -> Option<Vec<u8>> {
+        proof: BodyProof,
+    ) -> Result<Vec<u8>, AssetFetchError> {
         if transport.uses_tls() {
-            Self::https_get_to(host, target, path, None)
+            Self::https_get_to(host, target, path, None, proof)
         } else {
-            Self::http_get_plain_to(host, target, path)
+            Self::http_get_plain_to(host, target, path, proof)
         }
     }
 
-    fn http_get_plain(host: &str, port: u16, path: &str) -> Option<Vec<u8>> {
-        Self::http_get_plain_to(host, (host, port), path)
+    fn http_get_plain(
+        host: &str,
+        port: u16,
+        path: &str,
+        proof: BodyProof,
+    ) -> Result<Vec<u8>, AssetFetchError> {
+        Self::http_get_plain_to(host, (host, port), path, proof)
     }
 
     fn http_get_plain_to(
         host: &str,
         target: impl std::net::ToSocketAddrs,
         path: &str,
-    ) -> Option<Vec<u8>> {
-        use std::io::{Read, Write};
-        let mut stream = std::net::TcpStream::connect(target).ok()?;
-        stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-        write!(stream, "GET {path} HTTP/1.0\r\nHost: {host}\r\n\r\n").ok()?;
-        let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).ok()?;
-        Self::split_http_body(&buf)
+        proof: BodyProof,
+    ) -> Result<Vec<u8>, AssetFetchError> {
+        use std::io::Write;
+        let connect = || -> io::Result<std::net::TcpStream> {
+            let mut stream = std::net::TcpStream::connect(target)?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            write!(stream, "GET {path} HTTP/1.0\r\nHost: {host}\r\n\r\n")?;
+            Ok(stream)
+        };
+        let mut stream = connect().map_err(|_| AssetFetchError::Connection)?;
+        let (received, end) = Self::read_reply(&mut stream);
+        reply_body(&received, end, proof)
+    }
+
+    /// Read `stream` until it ends. A read error ends the read as
+    /// [`ReplyEnd::Broken`] and the bytes that arrived before it stay in the
+    /// result.
+    fn read_reply(stream: &mut impl io::Read) -> (Vec<u8>, ReplyEnd) {
+        let mut received = Vec::new();
+        // `read_to_end` leaves the bytes it read in `received` when it fails.
+        let end = match stream.read_to_end(&mut received) {
+            Ok(_) => ReplyEnd::Closed,
+            Err(_) => ReplyEnd::Broken,
+        };
+        (received, end)
     }
 
     fn https_get(
@@ -2663,8 +2771,9 @@ impl Client {
         port: u16,
         path: &str,
         login_key_timeout: Option<Duration>,
-    ) -> Option<Vec<u8>> {
-        Self::https_get_to(host, (host, port), path, login_key_timeout)
+        proof: BodyProof,
+    ) -> Result<Vec<u8>, AssetFetchError> {
+        Self::https_get_to(host, (host, port), path, login_key_timeout, proof)
     }
 
     fn https_get_to(
@@ -2672,39 +2781,34 @@ impl Client {
         target: impl std::net::ToSocketAddrs,
         path: &str,
         login_key_timeout: Option<Duration>,
-    ) -> Option<Vec<u8>> {
-        use std::io::{Read, Write};
-        let tcp = if let Some(timeout) = login_key_timeout {
-            target
-                .to_socket_addrs()
-                .ok()?
-                .find_map(|addr| std::net::TcpStream::connect_timeout(&addr, timeout).ok())?
-        } else {
-            std::net::TcpStream::connect(target).ok()?
-        };
-        tcp.set_read_timeout(Some(login_key_timeout.unwrap_or(Duration::from_secs(8))))
+        proof: BodyProof,
+    ) -> Result<Vec<u8>, AssetFetchError> {
+        use std::io::Write;
+        let connect = || -> Option<native_tls::TlsStream<std::net::TcpStream>> {
+            let tcp = if let Some(timeout) = login_key_timeout {
+                target
+                    .to_socket_addrs()
+                    .ok()?
+                    .find_map(|addr| std::net::TcpStream::connect_timeout(&addr, timeout).ok())?
+            } else {
+                std::net::TcpStream::connect(target).ok()?
+            };
+            tcp.set_read_timeout(Some(login_key_timeout.unwrap_or(Duration::from_secs(8))))
+                .ok()?;
+            if let Some(timeout) = login_key_timeout {
+                tcp.set_write_timeout(Some(timeout)).ok()?;
+            }
+            let mut stream = tls_connector().ok()?.connect(host, tcp).ok()?;
+            write!(
+                stream,
+                "GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+            )
             .ok()?;
-        if let Some(timeout) = login_key_timeout {
-            tcp.set_write_timeout(Some(timeout)).ok()?;
-        }
-        let connector = native_tls::TlsConnector::new().ok()?;
-        let mut stream = connector.connect(host, tcp).ok()?;
-        write!(
-            stream,
-            "GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n"
-        )
-        .ok()?;
-        let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).ok()?;
-        Self::split_http_body(&buf)
-    }
-
-    pub(crate) fn split_http_body(buf: &[u8]) -> Option<Vec<u8>> {
-        if !buf.starts_with(b"HTTP/1.0 200 ") && !buf.starts_with(b"HTTP/1.1 200 ") {
-            return None;
-        }
-        let split = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
-        Some(buf[split + 4..].to_vec())
+            Some(stream)
+        };
+        let mut stream = connect().ok_or(AssetFetchError::Connection)?;
+        let (received, end) = Self::read_reply(&mut stream);
+        reply_body(&received, end, proof)
     }
 
     /// Extract the first whole decimal run of at least 250 digits in client.js.
@@ -2736,17 +2840,35 @@ impl Client {
         host: &str,
         port: u16,
     ) -> Option<String> {
+        Self::fetch_login_modulus_checked(transport, host, port).ok()
+    }
+
+    /// [`Self::fetch_login_modulus_for`] with the reason for a failure. The
+    /// key is always exactly [`LOGIN_MODULUS_DIGITS`] digits, however the
+    /// response ended: a shorter one is `Incomplete` and never returned, a
+    /// longer one or a body with no key is `Checksum`.
+    pub fn fetch_login_modulus_checked(
+        transport: crate::Transport,
+        host: &str,
+        port: u16,
+    ) -> Result<String, AssetFetchError> {
         let body = if transport.uses_tls() {
             Self::https_get(
                 host,
                 port,
                 "/client/client.js",
                 Some(Duration::from_secs(2)),
+                BodyProof::LoginKey,
             )?
         } else {
-            Self::http_get_plain(host, port, "/client/client.js")?
+            Self::http_get_plain(host, port, "/client/client.js", BodyProof::LoginKey)?
         };
-        Self::login_modulus_from_client_js(&body)
+        let key = Self::login_modulus_from_client_js(&body).ok_or(AssetFetchError::Checksum)?;
+        match key.len().cmp(&LOGIN_MODULUS_DIGITS) {
+            std::cmp::Ordering::Less => Err(AssetFetchError::Incomplete),
+            std::cmp::Ordering::Equal => Ok(key),
+            std::cmp::Ordering::Greater => Err(AssetFetchError::Checksum),
+        }
     }
 
     /// TS `getJagChecksums`: GET `/crc` (9×g4 + hash). Hash check matches
@@ -2755,8 +2877,9 @@ impl Client {
     /// `checksum problem` on a bad parse), which `fetch_jag_checksums`
     /// shows in the per-second countdown.
     fn get_jag_checksums(host: &str, port: u16) -> Result<[i32; 9], &'static str> {
-        let body = Self::http_get(host, port, "/crc").ok_or("connection problem")?;
-        Self::parse_jag_checksums(body)
+        let body = Self::http_get(host, port, "/crc", BodyProof::Checksums)
+            .map_err(AssetFetchError::message)?;
+        Self::parse_jag_checksums(&body)
     }
 
     pub fn get_jag_checksums_for(
@@ -2783,12 +2906,11 @@ impl Client {
         host: &str,
         target: impl std::net::ToSocketAddrs,
     ) -> Result<[i32; 9], AssetFetchError> {
-        let body = Self::http_get_to(transport, host, target, "/crc")
-            .ok_or(AssetFetchError::Connection)?;
-        Self::parse_jag_checksums(body).map_err(|_| AssetFetchError::Checksum)
+        let body = Self::http_get_to(transport, host, target, "/crc", BodyProof::Checksums)?;
+        Self::parse_jag_checksums(&body).map_err(|_| AssetFetchError::Checksum)
     }
 
-    pub(crate) fn parse_jag_checksums(body: Vec<u8>) -> Result<[i32; 9], &'static str> {
+    pub(crate) fn parse_jag_checksums(body: &[u8]) -> Result<[i32; 9], &'static str> {
         if body.len() < 40 {
             return Err("checksum problem");
         }
@@ -2861,8 +2983,13 @@ impl Client {
                 return Ok(bytes);
             }
         }
-        let bytes = Self::http_get_for(transport, host, port, &format!("/{filename}{crc}"))
-            .ok_or(AssetFetchError::Connection)?;
+        let bytes = Self::http_get_for(
+            transport,
+            host,
+            port,
+            &format!("/{filename}{crc}"),
+            BodyProof::Crc(crc),
+        )?;
         Self::accept_jag_download(cache_dir, filename, crc, bytes)
     }
 
@@ -3484,7 +3611,6 @@ impl Client {
             trace.complete("session_transfer");
         }
         self.shell.ground_trace = None;
-        self.shell.telemetry_289 = self.revision.is_289() || self.revision.is_377();
         self.stream = Some(stream);
         self.random_in = other.random_in.take();
         let mut out = std::mem::replace(&mut other.out, Packet::alloc_outbound(1));
@@ -3747,7 +3873,7 @@ impl Client {
             stream.set_deadline(None).map_err(|e| {
                 self.fail_title_login(io_error(LoginStage::ReadAccept, &e), reconnect)
             })?;
-            if self.revision.is_289() {
+            if !self.revision.is_377() {
                 self.cold_login_input_289();
             } else if self.revision.is_377() {
                 self.cold_login_input_377();
@@ -3760,12 +3886,23 @@ impl Client {
             self.ptype1 = -1;
             self.ptype2 = -1;
             self.psize = 0;
-            self.scene_state = 0;
-            self.menu_num_entries = 0;
             self.last_response = Some(Instant::now());
             // Java `Client.java` 3004: the grant clears the reboot countdown.
             self.reboot_timer = 0;
             self.logout_timer = 0;
+            // Java 274 Client.java:3626-3644,3673-3677; Java 289
+            // Client.java:3006-3057 reset the transient HUD/input state.
+            self.hint_type = 0;
+            self.menu_num_entries = 0;
+            self.is_menu_open = false;
+            self.use_mode = 0;
+            self.target_mode = 0;
+            self.scene_state = 0;
+            self.wave_count = 0;
+            self.minimap_state = 0;
+            self.main_overlay_id = -1;
+            self.dialog_input_open = false;
+            self.resumed_pause_button = false;
             self.last_outbound = Instant::now();
             self.session_exit_reason = None;
             self.begin_session_frames();
@@ -3776,9 +3913,21 @@ impl Client {
             self.side_modal_id = -1;
             self.chat_modal_id = -1;
             self.main_modal_id = -1;
+            self.clear_fullscreen_interfaces_377();
+            self.last_login_377 = None;
             self.tut_com_id = -1;
             self.tut_com_message = None;
             self.tut_flash_icon = -1;
+            self.in_multizone = 0;
+            self.oplogic1 = 0;
+            self.oplogic2 = 0;
+            self.oplogic3 = 0;
+            self.oplogic4 = 0;
+            self.oplogic5 = 0;
+            self.oplogic6 = 0;
+            self.oplogic7 = 0;
+            self.oplogic8 = 0;
+            self.oplogic9 = 0;
             self.minimap_level = -1;
             self.minimap_flag_x = 0;
             self.minimap_flag_z = 0;
@@ -3825,6 +3974,8 @@ impl Client {
             self.local_player = Some(player);
             self.reset_packet_observations();
             self.gens.session = self.gens.session.wrapping_add(1);
+            #[cfg(feature = "scenario-observe")]
+            self.reset_decoded_domain_counters();
             self.session_start_gens = self.gens;
             // Java `Client.java` 3700: `prepareGame()` rebuilds the game
             // frame the title draw consumed (Task 4b nulls the game areas,
@@ -3862,6 +4013,8 @@ impl Client {
             self.scene_load_start_time = Instant::now();
             self.reset_packet_observations();
             self.gens.session = self.gens.session.wrapping_add(1);
+            #[cfg(feature = "scenario-observe")]
+            self.reset_decoded_domain_counters();
             self.session_start_gens = self.gens;
             self.stream = Some(stream);
             return Ok(());
@@ -3879,7 +4032,7 @@ impl Client {
             ),
             6 => (
                 "RuneScape has been updated!".into(),
-                "Wrong RSA key; check this world's login key.".into(),
+                "Please reload this page.".into(),
             ),
             7 => (
                 "This world is full.".into(),
@@ -3912,9 +4065,32 @@ impl Client {
                 "You are standing in a members-only area.".into(),
                 "To play on this world move to a free area first".into(),
             ),
+            18 if self.revision.is_377() => (
+                "Account locked as we suspect it has been stolen.".into(),
+                "Press 'recover a locked account' on front page.".into(),
+            ),
             20 => (
                 "Invalid loginserver requested".into(),
                 "Please try using a different world.".into(),
+            ),
+            22 if self.revision.is_377() => {
+                ("Malformed login packet.".into(), "Please try again.".into())
+            }
+            23 if self.revision.is_377() => (
+                "No reply from loginserver.".into(),
+                "Please try again.".into(),
+            ),
+            24 if self.revision.is_377() => (
+                "Error loading your profile.".into(),
+                "Please contact customer support.".into(),
+            ),
+            25 if self.revision.is_377() => (
+                "Unexpected loginserver response.".into(),
+                "Please try using a different world.".into(),
+            ),
+            26 if self.revision.is_377() => (
+                "This computers address has been blocked".into(),
+                "as it was used to break our rules".into(),
             ),
             -1 => (
                 "No response from server".into(),
@@ -4999,16 +5175,24 @@ impl Client {
         if action == MiniMenuAction::ABUSE_REPORT {
             let option = self.menu_option[option_id as usize].clone();
             if let Some(tag) = option.find("@whi@") {
-                self.close_modal();
-                self.report_abuse_input = option[tag + 5..].trim().to_string();
-                self.report_abuse_mute_option = false;
-                let report = self
-                    .ifaces_merged()
-                    .find(|com| com.client_code == CC_REPORT_INPUT)
-                    .map(|com| com.layer_id);
-                if let Some(layer_id) = report {
-                    self.report_abuse_com_id = layer_id;
-                    self.main_modal_id = layer_id;
+                if !self.revision.is_274() && self.main_modal_id != -1 {
+                    self.add_chat(
+                        0,
+                        "Please close the interface you have open before using 'report abuse'",
+                        "",
+                    );
+                } else {
+                    self.close_modal();
+                    self.report_abuse_input = option[tag + 5..].trim().to_string();
+                    self.report_abuse_mute_option = false;
+                    let report = self
+                        .ifaces_merged()
+                        .find(|com| com.client_code == CC_REPORT_INPUT)
+                        .map(|com| com.layer_id);
+                    if let Some(layer_id) = report {
+                        self.report_abuse_com_id = layer_id;
+                        self.main_modal_id = layer_id;
+                    }
                 }
             }
         }
@@ -5712,12 +5896,20 @@ impl Client {
     /// Packet OOB (and any other logic panic) is Java `catch (Exception)`:
     /// T2 + logout, so one short frame cannot take down the OS thread.
     pub fn handle_packet(&mut self, ptype: i32, payload: &mut Packet) {
+        #[cfg(feature = "scenario-observe")]
+        self.begin_decoded_domain_dispatch();
         let ptype1 = self.ptype1;
         let ptype2 = self.ptype2;
         if self.revision.is_377() {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 self.dispatch_packet_377(ptype, payload)
             }));
+            #[cfg(feature = "scenario-observe")]
+            let applied = result.as_ref().is_ok_and(|result| result.is_ok());
+            #[cfg(feature = "scenario-observe")]
+            if !applied {
+                self.fail_decoded_domain_dispatch();
+            }
             match result {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
@@ -5731,6 +5923,10 @@ impl Client {
                     self.logout();
                 }
             }
+            #[cfg(feature = "scenario-observe")]
+            if applied {
+                self.finish_decoded_domain_dispatch();
+            }
             return;
         }
         if self.revision.is_289() {
@@ -5738,6 +5934,12 @@ impl Client {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 self.dispatch_packet_289(ptype, payload)
             }));
+            #[cfg(feature = "scenario-observe")]
+            let applied = result.is_ok();
+            #[cfg(feature = "scenario-observe")]
+            if !applied {
+                self.fail_decoded_domain_dispatch();
+            }
             match result {
                 Ok(R289Outcome::Applied(publication)) => publication.publish(&mut self.gens),
                 Ok(R289Outcome::Reset) => {}
@@ -5749,12 +5951,18 @@ impl Client {
                     }
                 }
             }
+            #[cfg(feature = "scenario-observe")]
+            if applied {
+                self.finish_decoded_domain_dispatch();
+            }
             return;
         }
         let result = catch_unwind(AssertUnwindSafe(|| {
             self.dispatch_packet(ptype, payload);
         }));
         if result.is_err() {
+            #[cfg(feature = "scenario-observe")]
+            self.fail_decoded_domain_dispatch();
             eprintln!("T2 - {ptype},{ptype1},{ptype2}");
             self.record_session_exit(self.protocol_error("T2", ptype));
             // `logout()` bumps every family (spec: REBUILD/logout → all).
@@ -5762,6 +5970,8 @@ impl Client {
         } else {
             // Preserve the established 274 publication behavior verbatim.
             self.bump_gens(ptype);
+            #[cfg(feature = "scenario-observe")]
+            self.finish_decoded_domain_dispatch();
         }
     }
 
@@ -6057,10 +6267,9 @@ impl Client {
         self.minimap_state = payload.g1();
     }
 
-    /// `ifAnimReset` from client-ts (10534): walk `id`'s children, zeroing
-    /// each child's `anim_frame`/`anim_cycle` and recursing `TYPE_LAYER`
-    /// children (the layer recursion is 0, not TS `type === 1`). Missing
-    /// children or missing child ids stop the walk.
+    /// Java's `ifAnimReset` resets direct children and recurses only into
+    /// type-1 children (274 Client.java:2017, 289 client.java:8824,
+    /// 377 Client.java:11544). Missing children stop the walk.
     pub fn if_anim_reset(&mut self, id: i32) {
         let Some(children) = self.if_(id as usize).and_then(|com| com.children.clone()) else {
             return;
@@ -6072,7 +6281,7 @@ impl Client {
             let Some(child) = self.if_(child_id as usize) else {
                 return;
             };
-            if child.r#type == ComponentType::TYPE_LAYER {
+            if child.r#type == ComponentType::TYPE_UNUSED {
                 self.if_anim_reset(child.id);
             }
             if let Some(com) = Arc::make_mut(&mut self.ifaces_mut)
@@ -6287,8 +6496,18 @@ impl Client {
                     ..Default::default()
                 }
             }
-            R289Operation::VarpSmall { id, value } => self.apply_varp_289(id, value),
-            R289Operation::VarpLarge { id, value } => self.apply_varp_289(id, value),
+            R289Operation::VarpSmall { id, value } => self.apply_varp_289(
+                id,
+                value,
+                #[cfg(feature = "scenario-observe")]
+                VarpPacketForm::Small,
+            ),
+            R289Operation::VarpLarge { id, value } => self.apply_varp_289(
+                id,
+                value,
+                #[cfg(feature = "scenario-observe")]
+                VarpPacketForm::Large,
+            ),
             R289Operation::VarpSync => self.apply_varp_sync_289(),
             R289Operation::UpdateStat { stat, xp, level } => {
                 self.apply_update_stat_289(stat, xp, level);
@@ -6482,7 +6701,7 @@ impl Client {
             if let (Some(types), Some(numbers)) =
                 (inv.link_obj_type.as_mut(), inv.link_obj_number.as_mut())
             {
-                for (slot, object, count) in entries {
+                for &(slot, object, count) in &entries {
                     if slot >= 0 && (slot as usize) < types.len() {
                         types[slot as usize] = object;
                         numbers[slot as usize] = count;
@@ -6491,6 +6710,8 @@ impl Client {
             }
         }
         self.observe_inventory_partial(component);
+        #[cfg(feature = "scenario-observe")]
+        self.observe_decoded_inventory_partial(component, entries.iter().copied());
     }
 
     fn apply_inventory_stop_transmit_289(&mut self, component: i32) {
@@ -6506,8 +6727,13 @@ impl Client {
         self.observe_inventory_stop(component);
     }
 
-    fn apply_varp_289(&mut self, id: i32, value: i32) -> R289Publication {
-        let changed = self.var.get(id as usize).copied() != Some(value);
+    fn apply_varp_289(
+        &mut self,
+        id: i32,
+        value: i32,
+        #[cfg(feature = "scenario-observe")] form: VarpPacketForm,
+    ) -> R289Publication {
+        let changed = self.var.get(id as usize).copied().unwrap_or(0) != value;
         grow_write(&mut self.var_serv, id, value);
         if changed {
             grow_write(&mut self.var, id, value);
@@ -6517,6 +6743,8 @@ impl Client {
                 self.redraw_chat = true;
             }
         }
+        #[cfg(feature = "scenario-observe")]
+        self.observe_decoded_varp_direct(id, value, form);
         R289Publication {
             varp: true,
             ..Default::default()
@@ -6529,7 +6757,7 @@ impl Client {
             let Some(&value) = self.var_serv.get(i) else {
                 continue;
             };
-            if self.var.get(i).copied() != Some(value) {
+            if self.var.get(i).copied().unwrap_or(0) != value {
                 grow_write(&mut self.var, i as i32, value);
                 self.client_var(i as i32);
                 changed = true;
@@ -6538,6 +6766,8 @@ impl Client {
         if changed {
             self.redraw_side = true;
         }
+        #[cfg(feature = "scenario-observe")]
+        self.observe_decoded_varp_sync();
         R289Publication {
             varp: true,
             ..Default::default()
@@ -6559,6 +6789,8 @@ impl Client {
                 }
             }
             self.stat_base_level[index] = base;
+            #[cfg(feature = "scenario-observe")]
+            self.observe_decoded_stat(stat, level, xp);
         }
     }
 
@@ -6673,7 +6905,6 @@ impl Client {
                 if let Some(com) = self.iface_mut(component as usize) {
                     if object == 65535 {
                         com.model1_type = 0;
-                        com.model1_id = 0;
                     } else {
                         com.model1_type = 4;
                         com.model1_id = object;
@@ -6693,13 +6924,13 @@ impl Client {
                 let head = self.local_player.as_ref().map(|local| {
                     local
                         .transmog
-                        .map(|npc_id| npc_id as i32)
+                        .map(|npc_id| (npc_id as i32).wrapping_add(305419896))
                         .unwrap_or_else(|| {
-                            (local.appearance[8] as i32) << 6
-                                | (local.appearance[0] as i32) << 12
-                                | (local.colour[0] as i32) << 24
-                                | (local.colour[4] as i32) << 18
-                                | local.appearance[11] as i32
+                            (i32::from(local.colour[0]) << 24)
+                                .wrapping_add(i32::from(local.colour[4]) << 18)
+                                .wrapping_add(i32::from(local.appearance[0]) << 12)
+                                .wrapping_add(i32::from(local.appearance[8]) << 6)
+                                .wrapping_add(i32::from(local.appearance[11]))
                         })
                 });
                 if let (Some(com), Some(head)) = (self.iface_mut(component as usize), head) {
@@ -6710,33 +6941,41 @@ impl Client {
             R289InterfaceOperation::IfOpenChat(id) => {
                 self.if_anim_reset(id);
                 self.observe_main_modal_close();
+                if self.side_modal_id != -1 {
+                    self.redraw_side = true;
+                    self.redraw_icons = true;
+                }
                 self.chat_modal_id = id;
                 self.side_modal_id = -1;
                 self.main_modal_id = -1;
                 self.redraw_chat = true;
-                self.redraw_side = true;
-                self.redraw_icons = true;
                 self.resumed_pause_button = false;
             }
             R289InterfaceOperation::IfOpenMain(id) => {
                 self.if_anim_reset(id);
                 self.observe_main_modal_open();
+                if self.side_modal_id != -1 {
+                    self.redraw_side = true;
+                    self.redraw_icons = true;
+                }
+                if self.chat_modal_id != -1 || self.dialog_input_open {
+                    self.redraw_chat = true;
+                }
                 self.main_modal_id = id;
                 self.side_modal_id = -1;
                 self.chat_modal_id = -1;
                 self.dialog_input_open = false;
-                self.redraw_chat = true;
-                self.redraw_side = true;
-                self.redraw_icons = true;
                 self.resumed_pause_button = false;
             }
             R289InterfaceOperation::IfOpenMainSide { main, side } => {
                 self.observe_main_modal_open();
+                if self.chat_modal_id != -1 || self.dialog_input_open {
+                    self.redraw_chat = true;
+                }
                 self.main_modal_id = main;
                 self.side_modal_id = side;
                 self.chat_modal_id = -1;
                 self.dialog_input_open = false;
-                self.redraw_chat = true;
                 self.redraw_side = true;
                 self.redraw_icons = true;
                 self.resumed_pause_button = false;
@@ -6744,11 +6983,13 @@ impl Client {
             R289InterfaceOperation::IfOpenSide(id) => {
                 self.if_anim_reset(id);
                 self.observe_main_modal_close();
+                if self.chat_modal_id != -1 || self.dialog_input_open {
+                    self.redraw_chat = true;
+                }
                 self.side_modal_id = id;
                 self.main_modal_id = -1;
                 self.chat_modal_id = -1;
                 self.dialog_input_open = false;
-                self.redraw_chat = true;
                 self.redraw_side = true;
                 self.redraw_icons = true;
                 self.resumed_pause_button = false;
@@ -6763,7 +7004,7 @@ impl Client {
         publication
     }
 
-    /// Java client.java:3159-3183, applied only after exact-frame decode.
+    /// Java 274 Client.java:7902-7925 / 289:7058-7081 share this welcome flow.
     /// DNS is optional lifecycle-owned display state, not packet-time IO.
     fn apply_last_login_info(&mut self, info: LastLoginInfo) -> R289Publication {
         self.last_login_ip = info.ip;
@@ -6809,7 +7050,6 @@ impl Client {
                 .unwrap_or(-1);
             if self.welcome_interface_id != -1 {
                 self.main_modal_id = self.welcome_interface_id;
-                self.redraw_frame = true;
             }
             self.report_abuse_input.clear();
             self.report_abuse_mute_option = false;
@@ -6818,12 +7058,12 @@ impl Client {
     }
 
     /// `addChat` from client-ts (11453): shift the 100 chat slots down one
-    /// (99→1), write the new line at slot 0, and redraw. R289 Java method99
-    /// (1819-1824) also captures every kind-0 tutorial notice, including
-    /// local notices and empty text; leave the base R274 path unchanged.
+    /// (99→1), write the new line at slot 0, and redraw. J274 Client.java
+    /// (3787-3790) and J289 method99 (1819-1824) capture every kind-0
+    /// tutorial notice, including local notices and empty text.
     /// Each appended line bumps `chat_seq` once (before the slot shift).
     pub fn add_chat(&mut self, r#type: i32, text: &str, sender: &str) {
-        if self.revision.is_289() && r#type == 0 && self.tut_com_id != -1 {
+        if !self.revision.is_377() && r#type == 0 && self.tut_com_id != -1 {
             self.tut_com_message = Some(text.to_string());
             self.shell.mouse_click_button = 0;
         }
@@ -7125,11 +7365,14 @@ impl Client {
     /// same-world friends to the front, with offline (world 0) friends last.
     /// The row swap needs temps: two runtime-indexed array elements cannot
     /// be mutably borrowed at once.
-    #[allow(clippy::manual_swap)]
     pub fn apply_update_friendlist(&mut self, payload: &mut Packet) {
         let username = payload.g8();
         let world = payload.g1();
+        self.update_friend_377_289(username, world);
+    }
 
+    #[allow(clippy::manual_swap)]
+    pub(super) fn update_friend_377_289(&mut self, username: i64, world: i32) {
         let mut display_name = Some(JString::to_screen_name(&JString::to_raw_username(username)));
         for i in 0..self.friend_count {
             if self.friend_userhash[i as usize] == username {
@@ -7194,6 +7437,9 @@ impl Client {
     /// click inside a box, select that tab and redraw both the side panel
     /// and the icon strips. Hit boxes verbatim from 2792-2844.
     pub fn handle_tab_clicks(&mut self) {
+        if self.fullscreen_interface_id_0 != -1 {
+            return;
+        }
         if self.shell.mouse_click_button == 0 {
             return;
         }
@@ -7557,14 +7803,14 @@ impl Client {
                 }
             }
             return true;
-        } else if self.revision.is_289() && client_code == CC_REPORT_MUTE_289 {
-            // Preserve the existing revision-289 report UI mapping.
+        } else if !self.revision.is_377() && client_code == CC_REPORT_MUTE_289 {
+            // J274 Client.java:8829-8832 and J289 client.java:1963-1974.
             self.report_abuse_mute_option = !self.report_abuse_mute_option;
-        } else if self.revision.is_289()
+        } else if !self.revision.is_377()
             && (CC_REPORT_REASON_START..=CC_REPORT_REASON_END_289).contains(&client_code)
         {
-            // Java client_button 601..=612: closeModal then SEND_SNAPSHOT /
-            // REPORT_ABUSE (289 id 94, length 10): namehash, reason and mute.
+            // J274 and J289 close the modal, then send report name, reason,
+            // and mute option when the name is nonempty.
             self.close_modal();
             if !self.report_abuse_input.is_empty() {
                 let userhash = JString::to_userhash(&self.report_abuse_input) as i64;
@@ -7794,6 +8040,12 @@ impl Client {
             if com.scroll_height <= height {
                 com.scroll_height = height + 1;
             }
+        } else if client_code == CC_REPORT_INPUT {
+            // J274 Client.java:2485-2491.
+            com.text.clear();
+            com.text.push_str(&self.report_abuse_input);
+            com.text
+                .push(if self.loop_cycle % 20 < 10 { '|' } else { ' ' });
         } else if client_code == CC_DESIGN_PREVIEW {
             // TS 10773-10820: spin the preview model around the y axis
             // every frame; the combined kit model (built above) is cached
@@ -7828,7 +8080,239 @@ impl Client {
             } else {
                 com.graphic_name = self.idk_design_button2.clone().unwrap_or_default();
             }
+        } else if !self.revision.is_377() {
+            // Java 274 Client.java:2493-2579 / 289 client.java:4733-4818.
+            // Reuse text buffers on every interface draw.
+            match client_code {
+                613 => {
+                    if self.staffmodlevel < 1 {
+                        com.text.clear();
+                    } else if self.report_abuse_mute_option {
+                        com.colour = 16711680;
+                        "Moderator option: Mute player for 48 hours: <ON>"
+                            .clone_into(&mut com.text);
+                    } else {
+                        com.colour = 16777215;
+                        "Moderator option: Mute player for 48 hours: <OFF>"
+                            .clone_into(&mut com.text);
+                    }
+                }
+                650 | 655 => {
+                    com.text.clear();
+                    if self.last_login_ip != 0 {
+                        com.text.push_str("You last logged in ");
+                        match self.days_since_login {
+                            0 => com.text.push_str("earlier today"),
+                            1 => com.text.push_str("yesterday"),
+                            days => write!(com.text, "{days} days ago").unwrap(),
+                        }
+                        com.text.push_str(" from: ");
+                        if let Some(dns) = &self.last_login_dns_display {
+                            com.text.push_str(dns);
+                        } else {
+                            write!(
+                                com.text,
+                                "{}",
+                                std::net::Ipv4Addr::from(self.last_login_ip as u32)
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+                651 => match self.last_login_message_count {
+                    0 => {
+                        "0 unread messages".clone_into(&mut com.text);
+                        com.colour = 16776960;
+                    }
+                    1 => {
+                        "1 unread message".clone_into(&mut com.text);
+                        com.colour = 65280;
+                    }
+                    count if count > 1 => {
+                        com.text.clear();
+                        write!(com.text, "{count} unread messages").unwrap();
+                        com.colour = 65280;
+                    }
+                    _ => {}
+                },
+                652 => match self.days_since_recovery_change {
+                    201 => {
+                        if self.members_warning == 1 {
+                            "@yel@This is a non-members world: @whi@Since you are a member we"
+                                .clone_into(&mut com.text);
+                        } else {
+                            com.text.clear();
+                        }
+                    }
+                    200 => {
+                        "You have not yet set any password recovery questions."
+                            .clone_into(&mut com.text);
+                    }
+                    days => {
+                        com.text.clear();
+                        match days {
+                            0 => com.text.push_str("Earlier today"),
+                            1 => com.text.push_str("Yesterday"),
+                            _ => write!(com.text, "{days} days ago").unwrap(),
+                        }
+                        com.text.push_str(" you changed your recovery questions");
+                    }
+                },
+                653 => {
+                    let text = match self.days_since_recovery_change {
+                        201 if self.members_warning == 1 => {
+                            "@whi@recommend you use a members world instead. You may use"
+                        }
+                        201 => "",
+                        200 => "We strongly recommend you do so now to secure your account.",
+                        _ => "If you do not remember making this change then cancel it immediately",
+                    };
+                    text.clone_into(&mut com.text);
+                }
+                654 => {
+                    let text = match self.days_since_recovery_change {
+                        201 if self.members_warning == 1 => {
+                            "@whi@this world but member benefits are unavailable whilst here."
+                        }
+                        201 => "",
+                        _ => "Do this from the 'account management' area on our front webpage",
+                    };
+                    text.clone_into(&mut com.text);
+                }
+                _ => {}
+            }
+        } else if let Some(info) = self.last_login_377.as_ref() {
+            // Java 377 Client.java:11831-11904. Reuse text storage and display
+            // the numeric address instead of performing blocking DNS.
+            match client_code {
+                660 => {
+                    com.text.clear();
+                    com.text.push_str("You last logged in @red@");
+                    match info.current_day - info.previous_login_day {
+                        days if days <= 0 => com.text.push_str("earlier today"),
+                        1 => com.text.push_str("yesterday"),
+                        days => write!(com.text, "{days} days ago").expect("writing to String"),
+                    }
+                    write!(
+                        com.text,
+                        "@bla@ from: @red@{}",
+                        std::net::Ipv4Addr::from(info.last_address as u32)
+                    )
+                    .expect("writing to String");
+                }
+                661 => {
+                    com.text.clear();
+                    if info.recovery_change_day == 0 {
+                        com.text.push_str(r"\nYou have not yet set any recovery questions.\nIt is @lre@strongly@yel@ recommended that you do so.\n\nIf you don't you will be @lre@unable to recover your\n@lre@password@yel@ if you forget it, or it is stolen.");
+                    } else if info.recovery_change_day <= info.current_day {
+                        com.text
+                            .push_str(r"\n\nRecovery Questions Last Set:\n@gre@");
+                        Self::write_login_date_377(
+                            &mut com.text,
+                            info.recovery_change_day,
+                            info.current_day,
+                        );
+                    } else {
+                        match info.current_day + 14 - info.recovery_change_day {
+                            days if days <= 0 => com.text.push_str("Earlier today"),
+                            1 => com.text.push_str("Yesterday"),
+                            days => write!(com.text, "{days} days ago").expect("writing to String"),
+                        }
+                        com.text.push_str(r" you requested@lre@ new recovery\n@lre@questions.@yel@ The requested change will occur\non: @lre@");
+                        Self::write_login_date_377(
+                            &mut com.text,
+                            info.recovery_change_day,
+                            info.current_day,
+                        );
+                        com.text.push_str(r"\n\nIf you do not remember making this request\ncancel it immediately, and change your password.");
+                    }
+                }
+                662 => {
+                    com.text.clear();
+                    match info.unread_messages {
+                        0 => com.text.push_str("You have @yel@0 unread messages"),
+                        1 => com.text.push_str("You have @gre@1 unread message"),
+                        count => write!(com.text, "You have @gre@{count} unread messages")
+                            .expect("writing to String"),
+                    }
+                    com.text.push_str(r"\nin your message centre.");
+                }
+                663 => {
+                    com.text.clear();
+                    com.text.push_str(r"Last password change:\n@gre@");
+                    if info.days_since_password_change > 0
+                        && info.days_since_password_change <= info.current_day + 10
+                    {
+                        Self::write_login_date_377(
+                            &mut com.text,
+                            info.days_since_password_change,
+                            info.current_day,
+                        );
+                    } else {
+                        com.text.push_str("Never changed");
+                    }
+                }
+                665 => {
+                    com.text.clear();
+                    if info.members_days > 2 && !self.config.members {
+                        com.text.push_str(r"This is a non-members\nworld. To enjoy your\nmembers benefits we\nrecommend you play on a\nmembers world instead.");
+                    } else if info.members_days > 2 {
+                        write!(
+                            com.text,
+                            r"\n\nYou have @gre@{}@yel@ days of\nmember credit remaining.",
+                            info.members_days
+                        )
+                        .expect("writing to String");
+                    } else if info.members_days > 0 {
+                        write!(com.text, r"You have @gre@{}@yel@ days of\nmember credit remaining.\n\n@lre@Credit low! Renew now\n@lre@to avoid losing members.", info.members_days).expect("writing to String");
+                    } else {
+                        com.text.push_str(r"You are not a member.\n\nChoose to subscribe and\nyou'll get loads of extra\nbenefits and features.");
+                    }
+                }
+                667 => {
+                    let text = if info.members_days > 2 && !self.config.members {
+                        r"To switch to a members-only world:\n1) Logout and return to the world selection page.\n2) Choose one of the members world with a gold star next to it's name.\n\nIf you prefer you can continue to use this world,\nbut members only features will be unavailable here."
+                    } else if info.members_days > 0 {
+                        r"To extend or cancel a subscription:\n1) Logout and return to the frontpage of this website.\n2)Choose the relevant option from the 'membership' section.\n\nNote: If you are a credit card subscriber a top-up payment will\nautomatically be taken when 3 days credit remain.\n(unless you cancel your subscription, which can be done at any time.)"
+                    } else {
+                        r"To start a subscripton:\n1) Logout and return to the frontpage of this website.\n2) Choose 'Start a new subscription'"
+                    };
+                    text.clone_into(&mut com.text);
+                }
+                668 => {
+                    let text = if info.recovery_change_day > info.current_day {
+                        r"To cancel this request:\n1) Logout and return to the frontpage of this website.\n2) Choose 'Cancel recovery questions'."
+                    } else {
+                        r"To change your recovery questions:\n1) Logout and return to the frontpage of this website.\n2) Choose 'Set new recovery questions'."
+                    };
+                    text.clone_into(&mut com.text);
+                }
+                _ => {}
+            }
         }
+    }
+
+    fn write_login_date_377(text: &mut String, day: i32, current_day: i32) {
+        // Java 377 Client.java:12905-12916: day zero is Unix day 11745.
+        if day > current_day + 10 {
+            text.push_str("Unknown");
+            return;
+        }
+        // Gregorian civil date from an epoch-day, without a calendar allocation.
+        let z = day + 11745 + 719468;
+        let era = z / 146097;
+        let doe = z - era * 146097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let mut year = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let date = doy - (153 * mp + 2) / 5 + 1;
+        let month = mp + if mp < 10 { 3 } else { -9 };
+        year += i32::from(month <= 2);
+        let month_name = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ][(month - 1) as usize];
+        write!(text, "{date}-{month_name}-{year}").expect("writing to String");
     }
 
     /// TS has no `handleSideIfClicks`: every button click flows through
@@ -7845,10 +8329,9 @@ impl Client {
     /// See `handle_side_if_clicks`: chat-modal button clicks flow through
     /// `build_minimenu` + `mouse_loop`/`doAction`.
     pub fn handle_chat_if_clicks(&mut self) {
-        // Java 289 6042-6046: only LEFT + non-null message acknowledges.
-        // The interface may remain open (or already have closed). R274's
-        // base handler was a no-op; do not add acknowledgement there.
-        if self.revision.is_289()
+        // J274 Client.java:9567-9571 and J289 6042-6046 acknowledge only a
+        // left click while a tutorial message is pending.
+        if !self.revision.is_377()
             && self.shell.mouse_click_button == 1
             && self.tut_com_message.is_some()
         {
@@ -7876,13 +8359,14 @@ impl Client {
             self.side_modal_id = -1;
             self.redraw_side = true;
             self.redraw_icons = true;
+            self.resumed_pause_button = false;
         }
         if self.chat_modal_id != -1 {
             self.chat_modal_id = -1;
             self.redraw_chat = true;
+            self.resumed_pause_button = false;
         }
         self.main_modal_id = -1;
-        self.resumed_pause_button = false;
     }
 
     /// `buildMinimenu` from Client.ts (2514-2599): rebuild the minimenu
@@ -7905,6 +8389,21 @@ impl Client {
         self.menu_option[0] = "Cancel".into();
         self.menu_action[0] = MiniMenuAction::CANCEL;
         self.menu_num_entries = 1;
+
+        // Java 377 Client.java:3888-3899 routes only the main fullscreen root.
+        if self.fullscreen_interface_id_0 != -1 {
+            self.last_over_com_id = 0;
+            self.add_component_options(
+                self.fullscreen_interface_id_0,
+                self.shell.mouse_x,
+                self.shell.mouse_y,
+                0,
+                0,
+                0,
+            );
+            self.over_main_com_id = self.last_over_com_id;
+            return;
+        }
 
         self.add_private_chat_options();
         self.last_over_com_id = 0;
@@ -8213,12 +8712,13 @@ impl Client {
         let Some(com) = self.if_(com_id as usize) else {
             return;
         };
+        let (width, height) = self.interface_layer_size(com_id, com.width, com.height);
         if com.r#type != ComponentType::TYPE_LAYER
             || com.hide
             || mouse_x < x
             || mouse_y < y
-            || mouse_x > x + com.width
-            || mouse_y > y + com.height
+            || mouse_x > x + width
+            || mouse_y > y + height
         {
             return;
         }
@@ -8964,6 +9464,8 @@ impl Client {
                         }
                     }
                     self.stat_base_level[stat as usize] = base;
+                    #[cfg(feature = "scenario-observe")]
+                    self.observe_decoded_stat(stat, level, xp);
                 }
                 self.ptype = -1;
             }
@@ -8983,10 +9485,22 @@ impl Client {
                 for npc in self.npc.iter_mut().flatten() {
                     npc.primary_anim = -1;
                 }
+                // Java keeps localPlayer in players[]; Rust stores a separate copy.
+                if let Some(local) = self.local_player.as_mut() {
+                    local.primary_anim = -1;
+                }
                 self.ptype = -1;
             }
 
             ServerProt::LAST_LOGIN_INFO => {
+                let info = LastLoginInfo {
+                    ip: payload.g4(),
+                    days: payload.g2(),
+                    recovery_days: payload.g1(),
+                    messages: payload.g2(),
+                    members_warning: payload.g1(),
+                };
+                self.apply_last_login_info(info).publish(&mut self.gens);
                 self.ptype = -1;
             }
 
@@ -9048,6 +9562,8 @@ impl Client {
                     self.client_var(varp_id);
                     self.redraw_side = true;
                 }
+                #[cfg(feature = "scenario-observe")]
+                self.observe_decoded_varp_direct(varp_id, value, VarpPacketForm::Small);
                 self.ptype = -1;
             }
 
@@ -9061,6 +9577,8 @@ impl Client {
                     self.client_var(varp_id);
                     self.redraw_side = true;
                 }
+                #[cfg(feature = "scenario-observe")]
+                self.observe_decoded_varp_direct(varp_id, value, VarpPacketForm::Large);
                 self.ptype = -1;
             }
 
@@ -9079,6 +9597,8 @@ impl Client {
                         self.redraw_side = true;
                     }
                 }
+                #[cfg(feature = "scenario-observe")]
+                self.observe_decoded_varp_sync();
                 self.ptype = -1;
             }
 
@@ -9229,13 +9749,13 @@ impl Client {
         self.apply_rebuild_zones(zone_x, zone_z);
     }
 
-    fn apply_rebuild_zones(&mut self, zone_x: i32, zone_z: i32) {
+    fn begin_rebuild_zones(&mut self, zone_x: i32, zone_z: i32) -> bool {
         if self.map_build_centre_zone_x == zone_x
             && self.map_build_centre_zone_z == zone_z
             && self.scene_state == 2
         {
             self.ptype = -1;
-            return;
+            return false;
         }
 
         self.map_build_centre_zone_x = zone_x;
@@ -9253,6 +9773,13 @@ impl Client {
 
         // The loading splash is drawn by the renderer: `check_minimap`
         // paints it (and builds the scene) on the next `mainredraw`.
+        true
+    }
+
+    fn apply_rebuild_zones(&mut self, zone_x: i32, zone_z: i32) {
+        if !self.begin_rebuild_zones(zone_x, zone_z) {
+            return;
+        }
 
         let start_x = (self.map_build_centre_zone_x - 6) / 8;
         let end_x = (self.map_build_centre_zone_x + 6) / 8;
@@ -9293,6 +9820,10 @@ impl Client {
             }
         }
 
+        self.finish_rebuild_zones();
+    }
+
+    fn finish_rebuild_zones(&mut self) {
         let dx = self.map_build_base_x - self.map_build_prev_base_x;
         let dz = self.map_build_base_z - self.map_build_prev_base_z;
         self.map_build_prev_base_x = self.map_build_base_x;
@@ -9398,6 +9929,8 @@ impl Client {
                 *z -= dz;
             }
         }
+        // Java 289 client.java:3122 and Java 377 Client.java:8301: only an actual rebuild ends the cutscene.
+        self.cinema_cam = false;
     }
 
     /// Common R289 admission and publication boundary. R289 operations are
@@ -10502,15 +11035,13 @@ impl Client {
                 let shape = info >> 2;
                 let rotate = info & 0x3;
 
-                // TS yields `undefined` for shape >= table length; skip the
-                // apply instead of panicking on the index. The +1 height
-                // reads need x+1/z+1 inside groundh (sized SIZE+1), so the
-                // same 0..SIZE bounds guard covers them.
+                // J274 Client.java:5606 requires x,z < 103 before reading the
+                // four corner heights.
                 if shape < LOC_SHAPE_TO_LAYER.len() as i32
                     && x >= 0
                     && z >= 0
-                    && x < BuildArea::SIZE
-                    && z < BuildArea::SIZE
+                    && x < BuildArea::SIZE - 1
+                    && z < BuildArea::SIZE - 1
                 {
                     let layer = LOC_SHAPE_TO_LAYER[shape as usize];
                     let level = self.minusedlevel as usize;
@@ -10526,17 +11057,14 @@ impl Client {
                     // renderer's lazy cache re-resolves).
                     match layer {
                         LocLayer::WALL => {
-                            if let Some(wall) = self.world.get_wall_mut(self.minusedlevel, x, z) {
-                                wall.anim_seq = seq;
-                                wall.anim_shape = shape;
-                                wall.anim_angle = rotate;
-                                wall.h_sw = height_sw;
-                                wall.h_se = height_se;
-                                wall.h_ne = height_ne;
-                                wall.h_nw = height_nw;
-                                self.world
-                                    .bump_loc_stamp(self.minusedlevel, x, z, LocLayer::WALL);
-                            }
+                            self.animate_wall(
+                                x,
+                                z,
+                                shape,
+                                rotate,
+                                seq,
+                                (height_sw, height_se, height_ne, height_nw),
+                            );
                         }
                         LocLayer::WALL_DECOR => {
                             // `getDecor(level, z, x)` in the TS swaps its
@@ -10545,9 +11073,9 @@ impl Client {
                                 decor.anim_seq = seq;
                                 decor.anim_shape = 4;
                                 decor.anim_angle = 0;
-                                // [sic] TS passes heightNE in the SE slot.
+                                // J274 Client.java:5607-5610,5626 keeps each corner.
                                 decor.h_sw = height_sw;
-                                decor.h_se = height_ne;
+                                decor.h_se = height_se;
                                 decor.h_ne = height_ne;
                                 decor.h_nw = height_nw;
                                 self.world.bump_loc_stamp(
@@ -10824,7 +11352,7 @@ impl Client {
                             if let Some(player) = player {
                                 player.loc_start_cycle = t1 + self.loop_cycle;
                                 player.loc_stop_cycle = t2 + self.loop_cycle;
-                                player.loc_model = Some(Box::new(model));
+                                player.loc_model = Some(Box::new(model.into()));
 
                                 player.loc_offset_x = x * 128 + width * 64;
                                 player.loc_offset_z = z * 128 + length * 64;
@@ -11075,11 +11603,14 @@ impl Client {
         self.chat_modal_id = -1;
         self.main_modal_id = -1;
         self.side_modal_id = -1;
+        self.clear_fullscreen_interfaces_377();
+        self.last_login_377 = None;
         self.reset_packet_observations();
         self.world.reset_map();
         self.projectiles.clear();
         self.spotanims.clear();
         self.loc_changes = LinkList::new();
+        self.map_build_region_377 = None;
         self.friend_server_status = 0;
         self.friend_count = 0;
         self.last_login_ip = 0;
@@ -11423,10 +11954,12 @@ impl Client {
     /// (273..373) button strip at y 467..499 cycles the mode, re-runs the
     /// mode labels (`redrawPrivacySettings`/`redrawChatback`) and sends
     /// `CHAT_SETMODE` with the three modes; the Report abuse button
-    /// (412..512) closes the modals and records `main_modal_id` from the
-    /// first interface with client code 600. `reportAbuseInput`,
-    /// `reportAbuseMuteOption` and `reportAbuseComId` are not ported.
+    /// (412..512) closes the modals, resets the report form and arms name
+    /// input using the first interface with client code 600.
     pub fn chat_mode_loop(&mut self) {
+        if self.fullscreen_interface_id_0 != -1 {
+            return;
+        }
         if self.shell.mouse_click_button != 1 {
             return;
         }
@@ -11479,12 +12012,23 @@ impl Client {
         {
             return;
         }
+        if !self.revision.is_274() && self.main_modal_id != -1 {
+            self.add_chat(
+                0,
+                "Please close the interface you have open before using 'report abuse'",
+                "",
+            );
+            return;
+        }
         self.close_modal();
+        self.report_abuse_input.clear();
+        self.report_abuse_mute_option = false;
         let report = self
             .ifaces_merged()
             .find(|e| e.client_code == CC_REPORT_INPUT)
             .map(|e| e.layer_id);
         if let Some(layer_id) = report {
+            self.report_abuse_com_id = layer_id;
             self.main_modal_id = layer_id;
         }
     }
@@ -11502,8 +12046,8 @@ impl Client {
     /// Local chat echo uses `toSentenceCase`, `WordFilter.filter`, and
     /// `add_chat`.
     pub fn handle_chat_input(&mut self) {
-        if self.revision.is_289() {
-            // J:10743-10750: count poll calls, not queued characters.
+        if !self.revision.is_377() {
+            // J274 Client.java:10193-10199: count poll calls, not queued characters.
             self.outbound.legacy().cyclelogic4 += 1;
             if self.outbound.legacy().cyclelogic4 > 192 {
                 self.outbound.legacy().cyclelogic4 = 0;
@@ -11524,6 +12068,21 @@ impl Client {
     /// Existing single-character `handleInputKey` chat-branch body.
     /// Does not count a revision-289 per-frame input poll.
     pub fn consume_chat_key(&mut self, key: i32) {
+        // J274 Client.java:10208-10212,10404-10407; Enter is ignored.
+        if self.main_modal_id != -1 && self.main_modal_id == self.report_abuse_com_id {
+            if key == 8 {
+                self.report_abuse_input.pop();
+            } else if ((97..=122).contains(&key)
+                || (65..=90).contains(&key)
+                || (48..=57).contains(&key)
+                || key == 32)
+                && self.report_abuse_input.encode_utf16().count() < 12
+            {
+                self.report_abuse_input
+                    .push(char::from_u32(key as u32).unwrap());
+            }
+            return;
+        }
         if self.social_input_open {
             if (32..=122).contains(&key) && self.social_input.len() < 80 {
                 self.social_input.push(char::from_u32(key as u32).unwrap());
@@ -11545,10 +12104,7 @@ impl Client {
                     let userhash = JString::to_userhash(&self.social_input) as i64;
                     self.del_friend(userhash);
                 }
-                if self.social_input_type == 3
-                    && !self.social_input.is_empty()
-                    && (self.revision.is_377() || self.social_userhash != 0)
-                {
+                if self.social_input_type == 3 && !self.social_input.is_empty() {
                     if self.revision.is_377() {
                         super::outbound_377::message_private_377(
                             &mut self.out,
@@ -11628,7 +12184,7 @@ impl Client {
             return;
         }
 
-        if self.chat_modal_id != -1 {
+        if self.chat_modal_id != -1 || self.fullscreen_interface_id_0 != -1 {
             return;
         }
 
@@ -11825,7 +12381,8 @@ impl Client {
         let mut button = self.shell.mouse_click_button;
         // TS 8263-8265: a target-mode click in the 516..765 x 160..205
         // strip (minimap/feedback area) is swallowed.
-        if self.target_mode == 1
+        if self.fullscreen_interface_id_0 == -1
+            && self.target_mode == 1
             && self.shell.mouse_click_x >= 516
             && self.shell.mouse_click_y >= 160
             && self.shell.mouse_click_x <= 765
@@ -11852,7 +12409,9 @@ impl Client {
                 // TS 8293-8325: leave-check on the live pointer position.
                 let mut x = self.shell.mouse_x;
                 let mut y = self.shell.mouse_y;
-                if self.menu_area == 0 {
+                if self.fullscreen_interface_id_0 != -1 {
+                    // Fullscreen menus already use canvas coordinates.
+                } else if self.menu_area == 0 {
                     x -= 4;
                     y -= 4;
                 } else if self.menu_area == 1 {
@@ -11967,6 +12526,16 @@ impl Client {
 
         let (click_x, click_y) = (self.shell.mouse_click_x, self.shell.mouse_click_y);
 
+        if self.fullscreen_interface_id_0 != -1 {
+            self.is_menu_open = true;
+            self.menu_area = 0;
+            self.menu_x = (click_x - width / 2).clamp(0, APPLET_W - width);
+            self.menu_y = click_y.clamp(0, (APPLET_H - height).max(0));
+            self.menu_width = width;
+            self.menu_height = self.menu_num_entries * 15 + 22;
+            return;
+        }
+
         // the viewport (TS 8463-8482)
         if Self::world_viewport_hit(click_x, click_y) {
             let mut x = click_x - (width / 2) - 4;
@@ -12077,11 +12646,7 @@ impl Client {
                 if let Some(loc) = loc {
                     let loc_name = loc.name.clone();
                     let loc_ops = loc.op.clone();
-                    let examine_code = if self.revision().is_377() {
-                        loc.id << 14
-                    } else {
-                        typecode
-                    };
+                    let examine_code = loc.id << 14;
                     if self.use_mode == 1 {
                         let option =
                             format!("Use {} with @cya@{}", self.obj_selected_name, loc_name);
@@ -12308,6 +12873,7 @@ impl Client {
         let name = player.name.clone().unwrap_or_default();
         let combat_level = player.combat_level;
         let skill_level = player.skill_level;
+        let team = player.team;
 
         let tooltip = if skill_level == 0 {
             if let Some(local) = &self.local_player {
@@ -12341,6 +12907,16 @@ impl Client {
                     if let Some(local) = &self.local_player {
                         if combat_level > local.combat_level {
                             priority = MiniMenuAction::_PRIORITY;
+                        }
+                        // Java 289 client.java:9252-9258 and Java 377
+                        // Client.java:10642-10648 let nonzero teams override the
+                        // combat-level priority.
+                        if local.team != 0 && team != 0 {
+                            priority = if local.team == team {
+                                MiniMenuAction::_PRIORITY
+                            } else {
+                                0
+                            };
                         }
                     }
                 } else if self.player_op_priority[i] {
@@ -12382,10 +12958,10 @@ impl Client {
     /// into the menu's viewport, side-panel, or chat-local coordinates.
     /// Iteration deliberately keeps the last matching row, as mouse_loop did.
     pub fn menu_option_at(&self, x: i32, y: i32) -> Option<i32> {
-        let (x, y) = match self.menu_area {
-            0 => (x - 4, y - 4),
-            1 => (x - 553, y - 205),
-            2 => (x - 17, y - 357),
+        let (x, y) = match (self.fullscreen_interface_id_0 != -1, self.menu_area) {
+            (false, 0) => (x - 4, y - 4),
+            (false, 1) => (x - 553, y - 205),
+            (false, 2) => (x - 17, y - 357),
             _ => (x, y),
         };
         let mut option = None;
@@ -12417,7 +12993,10 @@ impl Client {
     /// angle/zoom into a destination tile, then `tryMove(..., 1)` writes
     /// MOVE_MINIMAPCLICK and the 14 trailing bytes.
     pub fn minimap_loop(&mut self) {
-        if self.minimap_state != 0 || self.shell.mouse_click_button != 1 {
+        if self.fullscreen_interface_id_0 != -1
+            || self.minimap_state != 0
+            || self.shell.mouse_click_button != 1
+        {
             return;
         }
         let (px, pz, src_x, src_z) = match &self.local_player {
@@ -12487,9 +13066,10 @@ impl Client {
     /// available, -4 while player info is pending; on success sets
     /// `scene_state = 2`, runs `map_build` and emits MAP_BUILD_COMPLETE.
     pub fn check_scene(&mut self) -> i32 {
-        if self.map_build_index.is_empty()
-            || self.map_build_ground_data.is_empty()
-            || self.map_build_location_data.is_empty()
+        if self.map_build_region_377.is_none()
+            && (self.map_build_index.is_empty()
+                || self.map_build_ground_data.is_empty()
+                || self.map_build_location_data.is_empty())
         {
             return -1000; // custom
         }
@@ -12510,8 +13090,16 @@ impl Client {
         let mut ready = true;
         for i in 0..self.map_build_ground_data.len() {
             if let Some(data) = &self.map_build_location_data[i] {
-                let x = (self.map_build_index[i] >> 8) * 64 - self.map_build_base_x;
-                let z = (self.map_build_index[i] & 0xff) * 64 - self.map_build_base_z;
+                // Java 377 Client.java:3485-3488 checks source-square models
+                // in-area even when their world coordinates are far away.
+                let (x, z) = if self.map_build_region_377.is_some() {
+                    (10, 10)
+                } else {
+                    (
+                        (self.map_build_index[i] >> 8) * 64 - self.map_build_base_x,
+                        (self.map_build_index[i] & 0xff) * 64 - self.map_build_base_z,
+                    )
+                };
                 if !ClientBuild::check_locations_low_mem(
                     self.config.lowmem,
                     &self.cache,
@@ -12621,6 +13209,12 @@ impl Client {
 
         for level in 0..BuildArea::LEVELS {
             self.collision[level as usize].reset();
+            if self.revision.is_377() {
+                // Java 377 Client.java:3518-3524, also when leaving an instance.
+                for row in &mut self.mapl[level as usize] {
+                    row.fill(0);
+                }
+            }
         }
 
         let mut build = ClientBuild::new();
@@ -12639,13 +13233,15 @@ impl Client {
         }
 
         if build.low_mem {
-            self.world
-                .fill_base_level_with_revision(self.minusedlevel, self.revision);
+            self.world.fill_base_level(self.minusedlevel);
         } else {
-            self.world.fill_base_level_with_revision(0, self.revision);
+            self.world.fill_base_level(0);
         }
 
-        if !self.map_build_ground_data.is_empty() {
+        if self.map_build_region_377.is_some() {
+            self.out.p1_enc(self.client_opcode(ClientProt::NO_TIMEOUT));
+            self.load_region_ground_377(&mut build);
+        } else if !self.map_build_ground_data.is_empty() {
             self.out.p1_enc(self.client_opcode(ClientProt::NO_TIMEOUT));
 
             for i in 0..self.map_build_ground_data.len() {
@@ -12680,7 +13276,10 @@ impl Client {
         // reads the same ground the camera's `get_av_h` does.
         self.world.groundh.clone_from(&self.groundh);
 
-        if !self.map_build_location_data.is_empty() {
+        if self.map_build_region_377.is_some() {
+            self.out.p1_enc(self.client_opcode(ClientProt::NO_TIMEOUT));
+            self.load_region_locations_377(&mut build);
+        } else if !self.map_build_location_data.is_empty() {
             self.out.p1_enc(self.client_opcode(ClientProt::NO_TIMEOUT));
 
             for i in 0..self.map_build_location_data.len() {
@@ -13317,9 +13916,10 @@ impl Client {
             return;
         }
         // TS 2191-2192: the scene/minimap pass after the inbound reads.
-        if self.revision.is_289() {
+        // Java 274 Client.java:9347-9458 sends the same input events as 289.
+        if !self.revision.is_377() {
             self.input_packets_289();
-        } else if self.revision.is_377() {
+        } else {
             self.input_packets_377();
         }
         // The SIM half runs here unconditionally — `check_scene` →
@@ -13377,13 +13977,21 @@ impl Client {
                 ],
             );
         }
-        // Primary 289 J:6023-6027: after drag consumption, before walking.
-        if self.revision.is_289() {
-            self.cyclelogic7_289 += 1;
-            if self.cyclelogic7_289 > 62 {
-                self.cyclelogic7_289 = 0;
+        // J274 Client.java:9550-9554 and J289:6023-6027 share this cadence.
+        if !self.revision.is_377() {
+            self.cyclelogic7_legacy += 1;
+            if self.cyclelogic7_legacy > 62 {
+                self.cyclelogic7_legacy = 0;
                 self.out
                     .p1_enc(self.client_opcode(ClientProt::ANTICHEAT_CYCLELOGIC7));
+            }
+        }
+        let fullscreen_input = self.fullscreen_interface_id_0 != -1;
+        if fullscreen_input {
+            self.world.ground_x = -1;
+            self.world.ground_z = -1;
+            if !self.is_menu_open {
+                self.build_minimenu();
             }
         }
         self.handle_tab_clicks();
@@ -13500,7 +14108,9 @@ impl Client {
         {
             t.complete("no_walk_selected");
         }
-        self.minimap_loop();
+        if !fullscreen_input {
+            self.minimap_loop();
+        }
         // Java 9466-9467 then 9580: the entity movement pass runs before
         // the camera pass, so the orbit camera and minimap follow the walk.
         self.move_players();
@@ -13518,14 +14128,12 @@ impl Client {
         for i in 0..5 {
             self.cam_shake_cycle[i] += 1;
         }
-        // A host-owned session is unattended by default: the host, not the
-        // Java inactivity policy, owns its lifetime, so the timer stays
-        // suppressed for both revisions without manufacturing user input or
-        // packets. A host that asks for it ([`Client::set_host_idle_timer`])
-        // gets the Java 289 timer instead.
+        // A host-owned session is unattended by default; otherwise each Java
+        // revision runs its inactivity timer. A host can opt in with
+        // [`Client::set_host_idle_timer`].
         if self.idle_timer_suppressed() {
             self.shell.idle_cycles = 0;
-        } else if self.revision.is_289() || self.revision.is_377() {
+        } else {
             self.shell.idle_cycles += 1;
             if self.shell.idle_cycles > 4500 {
                 self.shell.idle_cycles -= 500;
@@ -13941,7 +14549,37 @@ impl Client {
     /// its projection until either this view or the camera changes.
     pub fn set_nav_debug_paint(&mut self, paint: Option<NavDebugPaint>) {
         self.nav_debug_paint = paint;
+        self.nav_debug_charge = None;
+        self.nav_debug_limit = None;
         self.nav_debug_paint_generation = self.nav_debug_paint_generation.wrapping_add(1);
+    }
+
+    /// Publish a fully charged replacement, or retain the prior input and
+    /// report its producer's refusal at the next frame boundary.
+    pub fn set_budgeted_nav_debug_paint(
+        &mut self,
+        candidate: Result<
+            (NavDebugPaint, Option<crate::render::budget::BudgetCharge>),
+            crate::render::budget::RenderLimit,
+        >,
+    ) -> Result<(), crate::render::budget::RenderLimit> {
+        match candidate {
+            Ok((paint, charge)) => {
+                self.nav_debug_paint = Some(paint);
+                self.nav_debug_charge = charge;
+                self.nav_debug_limit = None;
+                self.nav_debug_paint_generation = self.nav_debug_paint_generation.wrapping_add(1);
+                Ok(())
+            }
+            Err(limit) => {
+                self.nav_debug_limit = Some(limit);
+                Err(limit)
+            }
+        }
+    }
+
+    pub(crate) fn nav_debug_render_limit(&self) -> Option<crate::render::budget::RenderLimit> {
+        self.nav_debug_limit
     }
 
     /// The currently retained nav-debug view.
@@ -14104,6 +14742,7 @@ impl Client {
                 self.fade.lock().unwrap().finish_fade(self.midi_volume);
                 self.midi_playing = true;
                 self.midi_pending = None;
+                self.midi_deferred = self.midi.lock().unwrap().awaiting_sound_font();
             }
             // A rejected play keeps the old state: no gain restore, no
             // `midi_playing`, and any held pending swap survives.
@@ -14139,6 +14778,9 @@ impl Client {
     /// the new song at the current `midivol`, no fade-in). The latch is only
     /// advanced by the audio callback, so headless there is no swap.
     pub fn music_tick(&mut self) {
+        if self.midi_deferred {
+            self.start_deferred_midi();
+        }
         if !self.fade.lock().unwrap().swap_due() {
             return;
         }
@@ -14151,6 +14793,27 @@ impl Client {
         }
     }
 
+    /// Start the first song the backend held while the host's background
+    /// SoundFont load ran. Still loading: keep waiting, touch nothing. Ready:
+    /// the synthesizer is built off the lock from the in-memory font (no file
+    /// read) and swapped in. The fade was already restored when the song was
+    /// accepted, so only a failed start needs undoing.
+    fn start_deferred_midi(&mut self) {
+        let (start, still_held) = {
+            let mut midi = self.midi.lock().unwrap();
+            (midi.take_deferred_start(), midi.awaiting_sound_font())
+        };
+        self.midi_deferred = still_held;
+        if let Some(start) = start {
+            let song = start();
+            let mut midi = self.midi.lock().unwrap();
+            if !midi.play_prepared(song, self.midi_volume, false) {
+                self.midi_playing = false;
+            }
+            self.midi_deferred = midi.awaiting_sound_font();
+        }
+    }
+
     /// `stopMidi()` from Java (`Client.java` 6272): clear the fade flag and
     /// stop the backend (signlink `midi = "stop"`). The fade hard-cuts and
     /// any pending zone-song swap is dropped.
@@ -14160,6 +14823,7 @@ impl Client {
         self.midi.lock().unwrap().stop();
         self.midi_pending = None;
         self.midi_playing = false;
+        self.midi_deferred = false;
     }
 
     /// `setMidiVolume(active, volume)` from Java (`Client.java` 7712): store
@@ -14194,17 +14858,18 @@ impl Client {
         }
         if clientcode == 1 {
             let brightness = match value {
-                1 => 0.9,
-                2 => 0.8,
-                3 => 0.7,
-                4 => 0.6,
-                _ => return,
+                1 => Some(0.9),
+                2 => Some(0.8),
+                3 => Some(0.7),
+                4 => Some(0.6),
+                _ => None,
             };
-            Pix3D::init_colour_table(brightness);
-            // The texture-palette half of the brightness change runs on the
-            // renderer (the texels are its state); defer it to the next
-            // `game_draw` via `pending_brightness`.
-            self.pending_brightness = Some(brightness);
+            if let Some(brightness) = brightness {
+                Pix3D::init_colour_table(brightness);
+                // The texture-palette half runs on the renderer, so defer
+                // it to the next `game_draw`.
+                self.pending_brightness = Some(brightness);
+            }
             ObjType::clear_sprite_cache();
             self.redraw_frame = true;
             return;
@@ -14624,7 +15289,7 @@ impl Client {
             if let (Some(link_types), Some(link_numbers)) =
                 (inv.link_obj_type.as_mut(), inv.link_obj_number.as_mut())
             {
-                for (slot, id, count) in staged {
+                for &(slot, id, count) in &staged {
                     if slot >= 0 && (slot as usize) < link_types.len() {
                         link_types[slot as usize] = id;
                         link_numbers[slot as usize] = count;
@@ -14633,6 +15298,8 @@ impl Client {
             }
         }
         self.observe_inventory_partial(com_id);
+        #[cfg(feature = "scenario-observe")]
+        self.observe_decoded_inventory_partial(com_id, staged.iter().copied());
     }
 }
 
@@ -14739,13 +15406,16 @@ mod zone_post_build {
 
     #[test]
     fn loc_change_post_build_keeps_permanent_and_drops_timed() {
-        let mut c = Client::new(ClientConfig {
-            host: "127.0.0.1".into(),
-            port: 43594,
-            cache_dir: "/tmp".into(),
-            members: true,
-            lowmem: false,
-        });
+        let (mut c, _environment) = crate::client::test_support::isolated_client(
+            ClientConfig {
+                host: String::new(),
+                port: 0,
+                cache_dir: String::new(),
+                members: true,
+                lowmem: false,
+            },
+            ClientRevision::R274,
+        );
         c.loc_changes.push(LocChange {
             end_time: -1,
             x: 2,
@@ -14803,19 +15473,22 @@ mod try_move_path {
         assert_eq!(path.last(), Some(&(dest, 0)));
     }
 
-    fn empty_client() -> Client {
-        Client::new(ClientConfig {
-            host: "127.0.0.1".into(),
-            port: 43594,
-            cache_dir: "/tmp".into(),
-            members: true,
-            lowmem: false,
-        })
+    fn empty_client() -> (Client, crate::test_support::IsolatedEnvironment) {
+        crate::client::test_support::isolated_client(
+            ClientConfig {
+                host: String::new(),
+                port: 0,
+                cache_dir: String::new(),
+                members: true,
+                lowmem: false,
+            },
+            ClientRevision::R274,
+        )
     }
 
     #[test]
     fn run_enabled_reads_varp_173() {
-        let mut c = empty_client();
+        let (mut c, _environment) = empty_client();
         assert!(!c.run_enabled());
         if c.var.len() <= Client::RUN_VARP {
             c.var.resize(Client::RUN_VARP + 1, 0);
@@ -14830,7 +15503,7 @@ mod try_move_path {
         // means run is on (host `run_echo`). hide is per-client mut, so it
         // seeds the overlay (`set_iface` puts a default overlay beside the
         // decode slot).
-        let mut c = empty_client();
+        let (mut c, _environment) = empty_client();
         c.set_iface(152, IfType::default());
         c.set_iface(153, IfType::default());
         c.iface_mut(152).unwrap().hide = false;
@@ -14843,7 +15516,7 @@ mod try_move_path {
 
     #[test]
     fn unset_map_flag_retires_try_move_path() {
-        let mut c = empty_client();
+        let (mut c, _environment) = empty_client();
         c.try_move_path = vec![(1, 2), (3, 4)];
         c.minimap_flag_x = 5;
         c.minimap_flag_z = 6;
@@ -14859,7 +15532,7 @@ mod try_move_path {
 
     #[test]
     fn logout_retires_try_move_path() {
-        let mut c = empty_client();
+        let (mut c, _environment) = empty_client();
         c.try_move_path = vec![(8, 9)];
         c.logout();
         assert!(
@@ -14870,7 +15543,7 @@ mod try_move_path {
 
     #[test]
     fn rebuild_shifts_try_move_path_with_scene_origin() {
-        let mut c = empty_client();
+        let (mut c, _environment) = empty_client();
         c.map_build_centre_zone_x = 50;
         c.map_build_centre_zone_z = 50;
         c.map_build_base_x = (50 - 6) * 8;
@@ -14923,25 +15596,25 @@ mod recent_frames {
 mod dead_server_watchdog {
     use super::*;
 
-    /// A config pointed at a port nothing is listening on, so a watchdog
-    /// `lostCon` → re-login gets an immediate `ECONNREFUSED` (no hang, no
-    /// real server involved).
-    fn client_at_dead_port() -> Client {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        Client::new(ClientConfig {
-            host: "127.0.0.1".into(),
-            port,
-            cache_dir: "/tmp".into(),
-            members: true,
-            lowmem: true,
-        })
+    /// The test-owned loopback origin accepts and immediately closes game and
+    /// `/crc` requests, so watchdog re-login returns promptly without a real
+    /// server.
+    fn client_at_dead_port() -> (Client, crate::test_support::IsolatedEnvironment) {
+        crate::client::test_support::isolated_client(
+            ClientConfig {
+                host: String::new(),
+                port: 0,
+                cache_dir: String::new(),
+                members: true,
+                lowmem: true,
+            },
+            ClientRevision::R274,
+        )
     }
 
     #[test]
     fn stale_last_response_fires_lost_con_in_one_game_loop_pass() {
-        let mut c = client_at_dead_port();
+        let (mut c, _environment) = client_at_dead_port();
         c.ingame = true;
         c.last_response = Some(Instant::now() - Duration::from_secs(16));
         // One pass (the cadence of a parked host slot) must fire the
@@ -14956,7 +15629,7 @@ mod dead_server_watchdog {
 
     #[test]
     fn fresh_last_response_does_not_trip_the_watchdog() {
-        let mut c = client_at_dead_port();
+        let (mut c, _environment) = client_at_dead_port();
         c.ingame = true;
         c.last_response = Some(Instant::now());
         c.game_loop();
@@ -14965,7 +15638,7 @@ mod dead_server_watchdog {
 
     #[test]
     fn watchdog_stays_quiet_until_the_bound_elapses() {
-        let mut c = client_at_dead_port();
+        let (mut c, _environment) = client_at_dead_port();
         c.ingame = true;
         c.last_response = Some(Instant::now() - Duration::from_secs(14));
         c.game_loop();
@@ -14978,7 +15651,7 @@ mod dead_server_watchdog {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut c = client_at_dead_port();
+        let (mut c, _environment) = client_at_dead_port();
         let stream = ClientStream::connect(&addr.ip().to_string(), addr.port()).unwrap();
         c.stream = Some(stream);
         c.ptype = -1;
@@ -15021,21 +15694,24 @@ mod wave_arbitration {
         0x00, 0x00, 0x00, 0xff, 0xff,
     ];
 
-    fn client() -> Client {
-        let mut client = Client::new(ClientConfig {
-            host: "127.0.0.1".into(),
-            port: 43594,
-            cache_dir: "/tmp".into(),
-            members: true,
-            lowmem: false,
-        });
+    fn client() -> (Client, crate::test_support::IsolatedEnvironment) {
+        let (mut client, environment) = crate::client::test_support::isolated_client(
+            ClientConfig {
+                host: String::new(),
+                port: 0,
+                cache_dir: String::new(),
+                members: true,
+                lowmem: false,
+            },
+            ClientRevision::R274,
+        );
         client.jagfx.init(&mut Packet::new(JAGFX_FIXTURE.to_vec()));
         let mut longer = client.jagfx.synth[882].clone().expect("fixture sound");
         for tone in longer.tones.iter_mut().flatten() {
             tone.length = tone.length.saturating_mul(2);
         }
         Arc::make_mut(&mut client.jagfx.synth)[883] = Some(longer);
-        client
+        (client, environment)
     }
 
     fn generated_samples(client: &mut Client, id: i32) -> usize {
@@ -15063,11 +15739,11 @@ mod wave_arbitration {
     #[test]
     fn unresolved_377_wave_emits_java_synth_error_packet() {
         for report_wave_id in [true, false] {
-            let mut client = Client::new_with_revision(
+            let (mut client, _environment) = crate::client::test_support::isolated_client(
                 ClientConfig {
-                    host: "127.0.0.1".into(),
-                    port: 43594,
-                    cache_dir: "/tmp".into(),
+                    host: String::new(),
+                    port: 0,
+                    cache_dir: String::new(),
                     members: true,
                     lowmem: true,
                 },
@@ -15094,7 +15770,7 @@ mod wave_arbitration {
 
     #[test]
     fn shorter_wave_replaces_when_its_wall_clock_end_is_later() {
-        let mut client = client();
+        let (mut client, _environment) = client();
         let short = generated_samples(&mut client, 882);
         let long = generated_samples(&mut client, 883);
         let start = Instant::now();
@@ -15111,7 +15787,7 @@ mod wave_arbitration {
 
     #[test]
     fn headless_wave_expires_without_an_output_callback() {
-        let mut client = client();
+        let (mut client, _environment) = client();
         let short = generated_samples(&mut client, 882);
         let long = generated_samples(&mut client, 883);
         let start = Instant::now();
@@ -15128,7 +15804,7 @@ mod wave_arbitration {
 
     #[test]
     fn replay_restarts_pcm_without_extending_the_arbitration_end() {
-        let mut client = client();
+        let (mut client, _environment) = client();
         let short = generated_samples(&mut client, 882);
         let long = generated_samples(&mut client, 883);
         let start = Instant::now();
@@ -15342,7 +16018,7 @@ mod public_login_key_tests {
 
     #[test]
     fn extracts_first_long_decimal_run_and_fetches_from_client_js() {
-        let modulus = "1234567890".repeat(26);
+        let modulus = format!("{}123456789", "1234567890".repeat(30));
         let body = format!(
             "const short=12345; const key=\"{modulus}\"; const later=\"{}\";",
             "9".repeat(260)
@@ -15420,6 +16096,119 @@ mod public_login_key_tests {
             Client::get_jag_checksums_checked(Transport::Tcp, "127.0.0.1", port),
             Err(AssetFetchError::Connection)
         );
+    }
+
+    /// How the login key fetch reads a response that ends in each way
+    /// (`reply_server::end_cases`): a complete body behind an abrupt end
+    /// is the key, and a truncated key is never returned.
+    #[test]
+    fn login_key_fetch_reads_every_end_of_a_response() {
+        use crate::client::reply_server::{check_reader, end_cases};
+
+        let good = format!("const key=\"{}\";", crate::PROD_LOGIN_RSAN);
+        let cut = &good.as_bytes()[..good.len() - 30];
+        let cases = end_cases(good.as_bytes(), cut, crate::PROD_LOGIN_RSAN.to_string());
+        check_reader(&cases, |transport, port| {
+            Client::fetch_login_modulus_checked(transport, "localhost", port)
+        });
+    }
+
+    /// The login key is exactly the expected length however the response
+    /// ended: a shorter key is `Incomplete` and never returned, also from a
+    /// complete body that ends in order; a longer one is `Checksum`.
+    #[test]
+    fn login_key_fetch_wants_the_exact_modulus_length_at_every_end() {
+        use super::AssetFetchError;
+        use crate::client::reply_server::{framed, unframed, End, ReplyServer};
+
+        let key = |digits: usize| {
+            let digits = crate::PROD_LOGIN_RSAN.repeat(2)[..digits].to_string();
+            format!("const key=\"{digits}\";")
+        };
+        for transport in [Transport::Tcp, Transport::Wss] {
+            for (name, bytes, expect) in [
+                (
+                    "short key, no length, orderly close",
+                    unframed(key(280).as_bytes()),
+                    Err(AssetFetchError::Incomplete),
+                ),
+                (
+                    "short key, complete by its length",
+                    framed(key(280).as_bytes(), key(280).len()),
+                    Err(AssetFetchError::Incomplete),
+                ),
+                (
+                    "long key, complete by its length",
+                    framed(key(310).as_bytes(), key(310).len()),
+                    Err(AssetFetchError::Checksum),
+                ),
+                (
+                    "exact key, no length, orderly close",
+                    unframed(key(309).as_bytes()),
+                    Ok(crate::PROD_LOGIN_RSAN.to_string()),
+                ),
+            ] {
+                let server = ReplyServer::start(transport, bytes, End::Clean);
+                let got =
+                    Client::fetch_login_modulus_checked(transport, "localhost", server.port());
+                server.finish();
+                assert_eq!(got, expect, "{transport:?}: {name}");
+            }
+        }
+    }
+
+    /// The same for `/crc`.
+    #[test]
+    fn checksum_fetch_reads_every_end_of_a_response() {
+        use crate::client::reply_server::{check_reader, end_cases};
+
+        let checksums = [3, 1, 4, 1, 5, 9, 2, 6, 5];
+        let mut good: Vec<u8> = checksums
+            .iter()
+            .flat_map(|c: &i32| c.to_be_bytes())
+            .collect();
+        let hash = checksums
+            .iter()
+            .fold(1234i32, |hash, c| hash.wrapping_shl(1).wrapping_add(*c));
+        good.extend_from_slice(&hash.to_be_bytes());
+        let cases = end_cases(&good, &good[..36], checksums);
+        check_reader(&cases, |transport, port| {
+            Client::get_jag_checksums_at(transport, "localhost", ("127.0.0.1", port))
+        });
+    }
+
+    /// The same for a JAG file: a body that is not accepted is not cached.
+    #[test]
+    fn jag_file_fetch_reads_every_end_of_a_response() {
+        use crate::client::reply_server::{check_reader, end_cases};
+        use crate::io::Packet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static DIRS: AtomicUsize = AtomicUsize::new(0);
+        let good: Vec<u8> = (0..4096u32).map(|n| (n * 7 % 251) as u8).collect();
+        let mut checksums = [0i32; 9];
+        checksums[1] = Packet::getcrc(&good, 0, good.len());
+        let root = std::env::temp_dir().join(format!("274bot-jag-ends-{}", std::process::id()));
+        let cases = end_cases(&good, &good[..2048], good.clone());
+        check_reader(&cases, |transport, port| {
+            let dir = root.join(DIRS.fetch_add(1, Ordering::SeqCst).to_string());
+            let fetched = Client::get_jag_file_checked(
+                transport,
+                dir.to_str().unwrap(),
+                "localhost",
+                port,
+                "title",
+                1,
+                &checksums,
+            );
+            assert_eq!(
+                dir.join("title").is_file(),
+                fetched.is_ok(),
+                "a file is cached exactly when the fetch succeeded"
+            );
+            fetched
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Read the whole request head and return its request line. A mock that
@@ -15501,7 +16290,7 @@ mod main_modal_packet_tests {
             ClientConfig {
                 host: "127.0.0.1".into(),
                 port: 43594,
-                cache_dir: "/tmp".into(),
+                cache_dir: String::new(),
                 members: true,
                 lowmem: true,
             },
@@ -15639,7 +16428,7 @@ mod main_modal_packet_tests {
 
 #[cfg(test)]
 mod r377_unsupported_outbound_tests {
-    use super::{Client, ClientConfig, ClientRevision};
+    use super::{ClientConfig, ClientRevision};
     use crate::io::{ClientProt, ClientProt377, ClientStream};
     use std::io::{ErrorKind, Read};
     use std::net::TcpListener;
@@ -15647,11 +16436,11 @@ mod r377_unsupported_outbound_tests {
 
     #[test]
     fn unmapped_legacy_report_abuse_discards_batch_before_socket_write() {
-        let mut client = Client::new_with_revision(
+        let (mut client, _environment) = crate::client::test_support::isolated_client(
             ClientConfig {
-                host: "127.0.0.1".into(),
-                port: 43594,
-                cache_dir: ".r377-test-cache".into(),
+                host: String::new(),
+                port: 0,
+                cache_dir: String::new(),
                 members: true,
                 lowmem: false,
             },
