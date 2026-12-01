@@ -343,7 +343,6 @@ pub struct ConsumerFrame {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum PresentSubmit {
-    Legacy,
     Fresh(PresentToken),
     Busy,
     IdentityExhausted,
@@ -373,10 +372,6 @@ impl PresentGate {
                 .expect("registered retained geometry was validated before allocation")
                 .0
         })
-    }
-
-    pub(super) fn retained_present_enabled() -> bool {
-        true
     }
 
     /// Run the final display and optional retained copy in one encoder and

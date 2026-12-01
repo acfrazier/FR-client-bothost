@@ -2868,50 +2868,14 @@ impl RenderBackend for GpuBackend {
                 pass.draw(0..6, 0..1);
             }
         }
-        let submission = if PresentGate::retained_present_enabled() {
-            self.present_gate.submit_present(
-                &self.context.queue,
-                chrome_encoder,
-                &self.frame_textures[write],
-                &self.present_texture,
-                self.scene_ready,
-            )
-        } else {
-            chrome_encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.frame_textures[write],
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.present_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::Extent3d {
-                    width: FRAME_W,
-                    height: FRAME_H,
-                    depth_or_array_layers: 1,
-                },
-            );
-            self.context.queue.submit([chrome_encoder.finish()]);
-            PresentSubmit::Legacy
-        };
+        let submission = self.present_gate.submit_present(
+            &self.context.queue,
+            chrome_encoder,
+            &self.frame_textures[write],
+            &self.present_texture,
+            self.scene_ready,
+        );
         match submission {
-            PresentSubmit::Legacy => {
-                self.present_slot = write;
-                self.last_present_token = None;
-                self.last_present_valid = self.scene_ready;
-                FrameOutput::Texture(TextureHandle::untracked(
-                    self.context.device.clone(),
-                    self.context.queue.clone(),
-                    self.present_view.clone(),
-                    FRAME_W,
-                    FRAME_H,
-                ))
-            }
             PresentSubmit::Fresh(token) => {
                 self.present_slot = write;
                 self.last_present_token = Some(token);

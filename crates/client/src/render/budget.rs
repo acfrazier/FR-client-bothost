@@ -1,8 +1,8 @@
 //! Explicit byte budgets for render-owned memory.
 //!
-//! Explicitly configured process owners install a scope at each opted-in
-//! paint. Calibration uses the same byte budgets without compiling test
-//! controls. In the absence of a scope, allocation follows the legacy path.
+//! The host installs a process-owned scope for every production paint.
+//! Calibration overrides use the same byte budgets without test controls.
+//! Renderers outside a host scope retain unscoped allocation behavior.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -912,7 +912,7 @@ impl RenderBudget {
         })
     }
 
-    /// Install this explicitly configured budget for the current thread and
+    /// Install this budget for the current thread and
     /// restore any enclosing scope when the returned guard is dropped.
     pub fn scope(&self) -> RenderBudgetScope {
         let previous = ACTIVE_RENDER_BUDGET.with(|active| active.replace(Some(self.clone())));
@@ -936,7 +936,8 @@ impl RenderBudget {
         })
     }
 
-    pub(crate) fn is_scoped() -> bool {
+    /// Whether the current thread has an active render budget scope.
+    pub fn is_scoped() -> bool {
         ACTIVE_RENDER_BUDGET.with(|active| active.borrow().is_some())
     }
 }
