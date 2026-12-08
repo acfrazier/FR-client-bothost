@@ -18,6 +18,9 @@ use client::Transport;
 
 const MAP_RAW: &[u8] = b"map-bytes";
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(18);
+/// Positive 274 keepalive tests exit early once `00 00 00 0a` is observed; a
+/// wider ceiling absorbs macOS `launchd` timer coalescing on 20 ms sleeps.
+const KEEPALIVE_IDLE_274: Duration = Duration::from_secs(35);
 static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
 
 fn tmp(name: &str) -> PathBuf {
@@ -545,7 +548,7 @@ fn bound_revision_274_sends_java_keepalive() {
         serve_map(&mut sock, &body);
         sock.set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
-        let idle_until = Instant::now() + KEEPALIVE_IDLE;
+        let idle_until = Instant::now() + KEEPALIVE_IDLE_274;
         while Instant::now() < idle_until {
             let mut extra = [0u8; 4];
             match sock.read_exact(&mut extra) {
@@ -570,7 +573,7 @@ fn bound_revision_274_sends_java_keepalive() {
     od.request(3, 0);
     let first = wait_map(&mut od, Duration::from_secs(3));
     assert_eq!(first.as_deref(), Some(MAP_RAW));
-    idle_run(&mut od, Instant::now() + KEEPALIVE_IDLE, Some(&saw_legacy));
+    idle_run(&mut od, Instant::now() + KEEPALIVE_IDLE_274, Some(&saw_legacy));
     drop(od);
     server.join().unwrap();
     assert!(
@@ -596,7 +599,7 @@ fn unbound_load_on_demand_274_sends_java_keepalive() {
         serve_map(&mut sock, &body);
         sock.set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
-        let idle_until = Instant::now() + KEEPALIVE_IDLE;
+        let idle_until = Instant::now() + KEEPALIVE_IDLE_274;
         while Instant::now() < idle_until {
             let mut extra = [0u8; 4];
             match sock.read_exact(&mut extra) {
@@ -629,7 +632,7 @@ fn unbound_load_on_demand_274_sends_java_keepalive() {
     od.request(3, 0);
     let first = wait_map(od, Duration::from_secs(3));
     assert_eq!(first.as_deref(), Some(MAP_RAW));
-    idle_run(od, Instant::now() + KEEPALIVE_IDLE, Some(&saw_legacy));
+    idle_run(od, Instant::now() + KEEPALIVE_IDLE_274, Some(&saw_legacy));
     drop(c);
     server.join().unwrap();
     assert!(
