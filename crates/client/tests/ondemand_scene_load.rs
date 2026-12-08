@@ -573,7 +573,11 @@ fn bound_revision_274_sends_java_keepalive() {
     od.request(3, 0);
     let first = wait_map(&mut od, Duration::from_secs(3));
     assert_eq!(first.as_deref(), Some(MAP_RAW));
-    idle_run(&mut od, Instant::now() + KEEPALIVE_IDLE_274, Some(&saw_legacy));
+    idle_run(
+        &mut od,
+        Instant::now() + KEEPALIVE_IDLE_274,
+        Some(&saw_legacy),
+    );
     drop(od);
     server.join().unwrap();
     assert!(
