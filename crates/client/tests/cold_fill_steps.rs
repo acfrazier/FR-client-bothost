@@ -439,7 +439,7 @@ fn drain_all(mut od: OnDemand, packs: &PackSet) -> Duration {
         while od.loop_request().is_some() {
             left -= 1;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::yield_now();
     }
     let elapsed = started.elapsed();
     od.stop();
@@ -554,7 +554,7 @@ fn cold_fill_worker_resends_a_stuck_request_at_the_java_pace() {
         while od.loop_request().is_some() {
             left -= 1;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::yield_now();
     }
     let others = started.elapsed();
     std::thread::sleep(Duration::from_millis(700).saturating_sub(started.elapsed()));

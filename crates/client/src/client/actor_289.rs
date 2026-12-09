@@ -454,6 +454,7 @@ impl ActorFrame {
             npc_info: self.npc,
             ..Default::default()
         };
+        let level_changed = !self.npc && self.plane.is_some_and(|plane| plane != c.minusedlevel);
         if let Some(plane) = self.plane {
             c.minusedlevel = plane;
         }
@@ -530,6 +531,13 @@ impl ActorFrame {
                 }
             } else if c.players[id].as_ref().is_some_and(|p| p.cycle != cycle) {
                 c.players[id] = None;
+            }
+        }
+        if !self.npc {
+            if level_changed {
+                c.clear_zone_replay_marks();
+            } else {
+                c.complete_zone_replay_after_player_info();
             }
         }
         publication

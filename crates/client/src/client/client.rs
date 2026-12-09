@@ -512,6 +512,74 @@ impl LocalAnimationUpdate {
     }
 }
 
+const REPLAY_ZONE_SIDE: usize = 13;
+const REPLAY_ZONE_WORDS: usize = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ZoneReplayMarks {
+    pending: [u64; REPLAY_ZONE_WORDS],
+    complete: [u64; REPLAY_ZONE_WORDS],
+}
+
+impl ZoneReplayMarks {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn zone_bit(zone_x: i32, zone_z: i32) -> Option<(usize, u64)> {
+        if !(0..REPLAY_ZONE_SIDE as i32).contains(&zone_x)
+            || !(0..REPLAY_ZONE_SIDE as i32).contains(&zone_z)
+        {
+            return None;
+        }
+        let bit = zone_x as usize * REPLAY_ZONE_SIDE + zone_z as usize;
+        Some((bit / u64::BITS as usize, 1 << (bit % u64::BITS as usize)))
+    }
+
+    fn reset(&mut self, tile_x: i32, tile_z: i32) {
+        let Some((word, mask)) = Self::zone_bit(tile_x.div_euclid(8), tile_z.div_euclid(8)) else {
+            return;
+        };
+        self.pending[word] |= mask;
+        self.complete[word] &= !mask;
+    }
+
+    fn player_info(&mut self, player_tile: Option<(i32, i32)>) {
+        let Some((player_x, player_z)) = player_tile else {
+            self.clear();
+            return;
+        };
+        if !(0..(REPLAY_ZONE_SIDE as i32 * 8)).contains(&player_x)
+            || !(0..(REPLAY_ZONE_SIDE as i32 * 8)).contains(&player_z)
+        {
+            self.clear();
+            return;
+        }
+
+        for word in 0..REPLAY_ZONE_WORDS {
+            self.complete[word] |= self.pending[word];
+            self.pending[word] = 0;
+        }
+
+        let player_zone_x = player_x.div_euclid(8);
+        let player_zone_z = player_z.div_euclid(8);
+        for zone_x in 0..REPLAY_ZONE_SIDE {
+            for zone_z in 0..REPLAY_ZONE_SIDE {
+                let active = (zone_x as i64 - i64::from(player_zone_x)).abs() <= 3
+                    && (zone_z as i64 - i64::from(player_zone_z)).abs() <= 3;
+                if active {
+                    continue;
+                }
+                let bit = zone_x * REPLAY_ZONE_SIDE + zone_z;
+                let word = bit / u64::BITS as usize;
+                let mask = 1 << (bit % u64::BITS as usize);
+                self.pending[word] &= !mask;
+                self.complete[word] &= !mask;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct R289Publication {
     npc: bool,
@@ -1168,6 +1236,7 @@ pub struct Client {
     /// `None`. Populated by the zone task.
     pub ground_obj: GroundObjGrid,
     pub loc_changes: LinkList<LocChange>,
+    zone_replay_marks: ZoneReplayMarks,
     pub projectiles: LinkList<ClientProj>,
     pub spotanims: LinkList<MapSpotAnim>,
     /// `selfSlot`/`membersAccount` from `UPDATE_PID`; `worldUpdateNum`
@@ -1888,6 +1957,36 @@ impl Client {
         self.session_start_gens
     }
 
+    /// Completed revision-289 zone replay marks in scene-zone order
+    /// (`x * 13 + z`). Other protocol revisions never claim completion.
+    pub fn zone_replay_complete_zones(&self) -> [u64; REPLAY_ZONE_WORDS] {
+        if self.revision.is_289() {
+            self.zone_replay_marks.complete
+        } else {
+            [0; REPLAY_ZONE_WORDS]
+        }
+    }
+
+    pub(super) fn record_zone_replay_reset(&mut self, tile_x: i32, tile_z: i32) {
+        if self.revision.is_289() {
+            self.zone_replay_marks.reset(tile_x, tile_z);
+        }
+    }
+
+    pub(super) fn complete_zone_replay_after_player_info(&mut self) {
+        if self.revision.is_289() {
+            let player_tile = self
+                .local_player
+                .as_ref()
+                .map(|player| (player.route_x[0], player.route_z[0]));
+            self.zone_replay_marks.player_info(player_tile);
+        }
+    }
+
+    pub(super) fn clear_zone_replay_marks(&mut self) {
+        self.zone_replay_marks.clear();
+    }
+
     /// Last successful inventory packet facts for `component`.
     pub fn inventory_packet_state(&self, component: i32) -> Option<InventoryPacketState> {
         self.inventory_packet_states.get(&component).copied()
@@ -2003,6 +2102,7 @@ impl Client {
         self.session_resumable = false;
         self.session_frames = 0;
         self.recent_frames = RecentFrames::default();
+        self.zone_replay_marks.clear();
     }
 
     /// Rebind a disconnected public slot without rebuilding the shared cache.
@@ -2229,6 +2329,7 @@ impl Client {
             zone_update_z: 0,
             ground_obj: empty_ground_obj(),
             loc_changes: LinkList::new(),
+            zone_replay_marks: ZoneReplayMarks::default(),
             projectiles: LinkList::new(),
             spotanims: LinkList::new(),
             self_slot: -1,
@@ -9777,6 +9878,7 @@ impl Client {
     }
 
     fn apply_rebuild_zones(&mut self, zone_x: i32, zone_z: i32) {
+        self.zone_replay_marks.clear();
         if !self.begin_rebuild_zones(zone_x, zone_z) {
             return;
         }
@@ -11573,6 +11675,7 @@ impl Client {
         }
         self.r289_packet_reset = true;
         // The map is cleared below: a reconnect could not restore it.
+        self.zone_replay_marks.clear();
         self.session_resumable = false;
         self.pending_local_idle_request = false;
         if let Some(mut stream) = self.stream.take() {
@@ -16471,5 +16574,38 @@ mod r377_unsupported_outbound_tests {
             Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
             result => panic!("rejected batch reached socket: {result:?} {byte:?}"),
         }
+    }
+}
+#[cfg(test)]
+mod zone_replay_layout_tests {
+    use super::{Client, ClientConfig, ClientRevision, ZoneReplayMarks};
+
+    #[test]
+    fn zone_replay_marks_are_two_fixed_13_by_13_bitsets() {
+        assert_eq!(std::mem::size_of::<ZoneReplayMarks>(), 48);
+    }
+
+    #[test]
+    fn successful_session_start_clears_replay_marks() {
+        use crate::config::{Cache, IfType, IfTypeMut};
+        use std::sync::Arc;
+
+        let mut client = Client::from_shared_with_revision(
+            ClientConfig {
+                host: String::new(),
+                port: 0,
+                cache_dir: String::new(),
+                members: true,
+                lowmem: false,
+            },
+            Arc::new(Cache::default()),
+            Arc::new(Vec::<Option<Box<IfType>>>::new()),
+            Arc::new(Vec::<Option<Arc<IfTypeMut>>>::new()),
+            ClientRevision::R289,
+        );
+        client.zone_replay_marks.pending[0] = 1;
+        client.zone_replay_marks.complete[1] = 2;
+        client.begin_session_frames();
+        assert_eq!(client.zone_replay_marks, ZoneReplayMarks::default());
     }
 }

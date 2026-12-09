@@ -119,6 +119,7 @@ impl ZoneFrame {
             c.zone_update_z = z;
             publication.scene = true;
             if self.clear {
+                c.record_zone_replay_reset(x, z);
                 for tx in x..x + 8 {
                     for tz in z..z + 8 {
                         if tile(tx, tz)
