@@ -1343,7 +1343,7 @@ fn append_hull(
     colour: i32,
 ) -> Result<(), RenderLimit> {
     let Some((pos_x, pos_y, pos_z, yaw, model)) = r.world.loc_model_at_with_varps(
-        &client.world,
+        client.world.as_deref().expect(crate::render::RENDER_WORLD),
         &client.cache,
         client.loop_cycle,
         &client.var,

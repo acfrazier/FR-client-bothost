@@ -360,7 +360,7 @@ fn loc_add_change_applies_on_do_queue() {
     let mut p = loc_add_payload(0x11, 0x00, 0); // tile (1,1), shape 0 wall
     c.handle_packet(ServerProt::LOC_ADD_CHANGE, &mut p);
     c.game_loop();
-    assert!(c.world.get_wall(0, 1, 1).is_some());
+    assert!(c.world.as_deref().unwrap().get_wall(0, 1, 1).is_some());
 }
 
 #[test]
@@ -381,7 +381,7 @@ fn loc_add_change_waits_when_model_not_ready() {
     let mut p = loc_add_payload(0x11, 0x00, 0);
     c.handle_packet(ServerProt::LOC_ADD_CHANGE, &mut p);
     c.game_loop();
-    assert!(c.world.get_wall(0, 1, 1).is_none());
+    assert!(c.world.as_deref().unwrap().get_wall(0, 1, 1).is_none());
     assert!(c.loc_changes.head().is_some());
 }
 
@@ -401,6 +401,8 @@ fn loc_del_wall_decor_uses_tile_xz_not_swapped() {
     // Seed a wall-decor at (2, 5) directly; a swapped decor_type lookup
     // reads (5, 2) and finds nothing, so the delete would be skipped.
     c.world
+        .as_deref_mut()
+        .unwrap()
         .set_decor(0, 2, 5, 0, 0, 0, 0x40000000, 0, 0, 0, 0, 0, 0, 0);
     // pos 0x25 → tile (2, 5), info 0x10 → shape 4 (wall-decor), LOC_DEL.
     let mut p = Packet::alloc(0);
@@ -409,7 +411,7 @@ fn loc_del_wall_decor_uses_tile_xz_not_swapped() {
     p.pos = 0;
     c.handle_packet(ServerProt::LOC_DEL, &mut p);
     c.game_loop();
-    assert!(c.world.get_decor(0, 2, 5).is_none());
+    assert!(c.world.as_deref().unwrap().get_decor(0, 2, 5).is_none());
 }
 
 #[test]
@@ -428,7 +430,7 @@ fn loc_del_removes_wall() {
     p.pos = 0;
     c.handle_packet(ServerProt::LOC_DEL, &mut p);
     c.game_loop();
-    assert!(c.world.get_wall(0, 1, 1).is_none());
+    assert!(c.world.as_deref().unwrap().get_wall(0, 1, 1).is_none());
 }
 
 /// `info` bytes whose shape (info >> 2) is past the 23-entry
@@ -444,7 +446,7 @@ fn loc_add_change_out_of_range_shape_does_not_panic() {
     c.handle_packet(ServerProt::LOC_ADD_CHANGE, &mut p);
     c.game_loop();
     assert!(c.ingame);
-    assert!(c.world.get_wall(0, 1, 1).is_none());
+    assert!(c.world.as_deref().unwrap().get_wall(0, 1, 1).is_none());
     assert!(c.loc_changes.head().is_none());
 }
 
@@ -463,10 +465,10 @@ fn loc_anim_replaces_wall_model1() {
     c.ingame = true;
     c.zone_update_x = 0;
     c.zone_update_z = 0;
-    c.groundh[0][1][1] = 100;
-    c.groundh[0][2][1] = 200;
-    c.groundh[0][2][2] = 300;
-    c.groundh[0][1][2] = 400;
+    c.groundh_mut()[0][1][1] = 100;
+    c.groundh_mut()[0][2][1] = 200;
+    c.groundh_mut()[0][2][2] = 300;
+    c.groundh_mut()[0][1][2] = 400;
     let mut p = loc_add_payload(0x11, 0x00, 0);
     c.handle_packet(ServerProt::LOC_ADD_CHANGE, &mut p);
     c.game_loop();
@@ -478,7 +480,12 @@ fn loc_anim_replaces_wall_model1() {
     c.handle_packet(ServerProt::LOC_ANIM, &mut p);
     // The sim records the anim override + the packet-time heights; the
     // render side materialises the ClientLocAnim from them.
-    let wall = c.world.get_wall(0, 1, 1).expect("wall present");
+    let wall = c
+        .world
+        .as_deref()
+        .unwrap()
+        .get_wall(0, 1, 1)
+        .expect("wall present");
     assert_eq!(wall.anim_seq, 0);
     assert_eq!(wall.anim_shape, 0);
     assert_eq!(wall.anim_angle, 0);
@@ -487,10 +494,10 @@ fn loc_anim_replaces_wall_model1() {
     assert_eq!(wall.h_ne, 300);
     assert_eq!(wall.h_nw, 400);
     let mut rw = RenderWorld::new();
-    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+    rw.resolve_tile(c.world.as_deref().unwrap(), &c.cache, c.loop_cycle, 0, 1, 1)
         .unwrap();
     let SceneModel::LocAnim(anim) = rw
-        .wall_model1(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .wall_model1(c.world.as_deref().unwrap(), &c.cache, c.loop_cycle, 0, 1, 1)
         .unwrap()
         .expect("model1 set")
     else {
@@ -522,14 +529,19 @@ fn loc_anim_wall_door_animates_both_models() {
     p.p2(0);
     p.pos = 0;
     c.handle_packet(ServerProt::LOC_ANIM, &mut p);
-    let wall = c.world.get_wall(0, 1, 1).expect("wall present");
+    let wall = c
+        .world
+        .as_deref()
+        .unwrap()
+        .get_wall(0, 1, 1)
+        .expect("wall present");
     assert_eq!(wall.anim_shape, 2);
     assert_eq!(wall.anim_angle, 0);
     let mut rw = RenderWorld::new();
-    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+    rw.resolve_tile(c.world.as_deref().unwrap(), &c.cache, c.loop_cycle, 0, 1, 1)
         .unwrap();
     let SceneModel::LocAnim(m1) = rw
-        .wall_model1(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .wall_model1(c.world.as_deref().unwrap(), &c.cache, c.loop_cycle, 0, 1, 1)
         .unwrap()
         .expect("model1 set")
     else {
@@ -537,7 +549,7 @@ fn loc_anim_wall_door_animates_both_models() {
     };
     let (m1_shape, m1_angle) = (m1.shape, m1.angle);
     let SceneModel::LocAnim(m2) = rw
-        .wall_model2(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .wall_model2(c.world.as_deref().unwrap(), &c.cache, c.loop_cycle, 0, 1, 1)
         .unwrap()
         .expect("model2 set")
     else {
@@ -570,18 +582,23 @@ fn loc_anim_door_packet_overrides_non_door_placement() {
     p.p2(0);
     p.pos = 0;
     c.handle_packet(ServerProt::LOC_ANIM, &mut p);
-    let wall = c.world.get_wall(0, 1, 1).expect("wall present");
+    let wall = c
+        .world
+        .as_deref()
+        .unwrap()
+        .get_wall(0, 1, 1)
+        .expect("wall present");
     assert_eq!(wall.anim_shape, 2);
     let mut rw = RenderWorld::new();
-    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+    rw.resolve_tile(c.world.as_deref().unwrap(), &c.cache, c.loop_cycle, 0, 1, 1)
         .unwrap();
     let m1_anim = matches!(
-        rw.wall_model1(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        rw.wall_model1(c.world.as_deref().unwrap(), &c.cache, c.loop_cycle, 0, 1, 1)
             .expect("unscoped wall lookup stays within its render budget"),
         Some(SceneModel::LocAnim(_))
     );
     let m2_anim = matches!(
-        rw.wall_model2(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        rw.wall_model2(c.world.as_deref().unwrap(), &c.cache, c.loop_cycle, 0, 1, 1)
             .expect("unscoped wall lookup stays within its render budget"),
         Some(SceneModel::LocAnim(_))
     );
@@ -601,12 +618,14 @@ fn loc_anim_wall_decor_uses_tile_xz() {
     c.scene_state = 2;
     c.ingame = true;
     c.zone_update_x = 0;
-    c.groundh[0][2][5] = 100;
-    c.groundh[0][3][5] = 200;
-    c.groundh[0][3][6] = 300;
-    c.groundh[0][2][6] = 400;
+    c.groundh_mut()[0][2][5] = 100;
+    c.groundh_mut()[0][3][5] = 200;
+    c.groundh_mut()[0][3][6] = 300;
+    c.groundh_mut()[0][2][6] = 400;
     c.zone_update_z = 0;
     c.world
+        .as_deref_mut()
+        .unwrap()
         .set_decor(0, 2, 5, 0, 0, 0, 0x40000000, 0, 0, 0, 0, 0, 0, 0);
     let mut p = Packet::alloc(0);
     p.p1(0x25); // tile (2, 5)
@@ -614,7 +633,12 @@ fn loc_anim_wall_decor_uses_tile_xz() {
     p.p2(0);
     p.pos = 0;
     c.handle_packet(ServerProt::LOC_ANIM, &mut p);
-    let decor = c.world.get_decor(0, 2, 5).expect("decor present");
+    let decor = c
+        .world
+        .as_deref()
+        .unwrap()
+        .get_decor(0, 2, 5)
+        .expect("decor present");
     assert_eq!(decor.anim_seq, 0);
     assert_eq!(decor.anim_shape, 4);
     assert_eq!(decor.anim_angle, 0);
@@ -624,10 +648,10 @@ fn loc_anim_wall_decor_uses_tile_xz() {
         (100, 200, 300, 400)
     );
     let mut rw = RenderWorld::new();
-    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 2, 5)
+    rw.resolve_tile(c.world.as_deref().unwrap(), &c.cache, c.loop_cycle, 0, 2, 5)
         .unwrap();
     let model = rw
-        .decor_model(&c.world, &c.cache, c.loop_cycle, 0, 2, 5)
+        .decor_model(c.world.as_deref().unwrap(), &c.cache, c.loop_cycle, 0, 2, 5)
         .unwrap()
         .expect("decor model set");
     assert!(matches!(model, SceneModel::LocAnim(_)));
@@ -645,6 +669,8 @@ fn loc_anim_scene_remaps_shape_11_to_10() {
     // typecode bits 29-30 == 2 marks the sprite as a scene (get_scene_mut
     // looks for that bit pattern on the tile's sprites).
     c.world
+        .as_deref_mut()
+        .unwrap()
         .add_scenery(0, 1, 1, 0, 0x40000000, 0, 1, 1, 0, 0, 0, 0, 0);
     let mut p = Packet::alloc(0);
     p.p1(0x11);
@@ -652,14 +678,24 @@ fn loc_anim_scene_remaps_shape_11_to_10() {
     p.p2(0);
     p.pos = 0;
     c.handle_packet(ServerProt::LOC_ANIM, &mut p);
-    let sprite = c.world.get_scene(0, 1, 1).expect("sprite present");
+    let sprite = c
+        .world
+        .as_deref()
+        .unwrap()
+        .get_scene(0, 1, 1)
+        .expect("sprite present");
     assert_eq!(sprite.anim_seq, 0);
     assert_eq!(sprite.anim_shape, 10); // 11 remapped to 10 before recording
     assert_eq!(sprite.anim_angle, 0);
-    let index = c.world.scene_sprite_index(0, 1, 1).expect("sprite index");
+    let index = c
+        .world
+        .as_deref()
+        .unwrap()
+        .scene_sprite_index(0, 1, 1)
+        .expect("sprite index");
     let mut rw = RenderWorld::new();
     let SceneModel::LocAnim(anim) = rw
-        .sprite_model(&c.world, &c.cache, c.loop_cycle, index)
+        .sprite_model(c.world.as_deref().unwrap(), &c.cache, c.loop_cycle, index)
         .unwrap()
         .expect("sprite model set")
     else {
@@ -677,6 +713,8 @@ fn loc_anim_ground_decor_model() {
     c.scene_state = 2;
     c.ingame = true;
     c.world
+        .as_deref_mut()
+        .unwrap()
         .set_ground_decor(0, 1, 1, 0, 0x40000000, 0, 0, 0, 0, 0);
     let mut p = Packet::alloc(0);
     p.p1(0x11);
@@ -684,14 +722,19 @@ fn loc_anim_ground_decor_model() {
     p.p2(0);
     p.pos = 0;
     c.handle_packet(ServerProt::LOC_ANIM, &mut p);
-    let gd = c.world.get_gd(0, 1, 1).expect("ground decor present");
+    let gd = c
+        .world
+        .as_deref()
+        .unwrap()
+        .get_gd(0, 1, 1)
+        .expect("ground decor present");
     assert_eq!(gd.anim_seq, 0);
     assert_eq!(gd.anim_shape, 22);
     let mut rw = RenderWorld::new();
-    rw.resolve_tile(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+    rw.resolve_tile(c.world.as_deref().unwrap(), &c.cache, c.loop_cycle, 0, 1, 1)
         .unwrap();
     let SceneModel::LocAnim(anim) = rw
-        .gd_model(&c.world, &c.cache, c.loop_cycle, 0, 1, 1)
+        .gd_model(c.world.as_deref().unwrap(), &c.cache, c.loop_cycle, 0, 1, 1)
         .unwrap()
         .expect("gd model set")
     else {
@@ -721,7 +764,15 @@ fn loc_anim_out_of_range_shape_does_not_panic() {
     c.handle_packet(ServerProt::LOC_ANIM, &mut p);
     assert!(c.ingame);
     // The out-of-range shape skipped the apply: no anim override recorded.
-    assert_eq!(c.world.get_wall(0, 1, 1).unwrap().anim_seq, -1);
+    assert_eq!(
+        c.world
+            .as_deref()
+            .unwrap()
+            .get_wall(0, 1, 1)
+            .unwrap()
+            .anim_seq,
+        -1
+    );
 }
 
 #[test]
@@ -733,6 +784,8 @@ fn loc_anim_rejects_the_103_edge_like_java() {
         c.zone_update_x = zone_x;
         c.zone_update_z = zone_z;
         c.world
+            .as_deref_mut()
+            .unwrap()
             .set_decor(0, x, z, 0, 0, 0, 0x40000000, 0, 0, 0, 0, 0, 0, 0);
         let mut p = Packet::alloc(0);
         p.p1(tile);
@@ -741,7 +794,12 @@ fn loc_anim_rejects_the_103_edge_like_java() {
         p.pos = 0;
         c.handle_packet(ServerProt::LOC_ANIM, &mut p);
         assert_eq!(
-            c.world.get_decor(0, x, z).unwrap().anim_seq,
+            c.world
+                .as_deref()
+                .unwrap()
+                .get_decor(0, x, z)
+                .unwrap()
+                .anim_seq,
             -1,
             "J274 Client.java:5606 accepts only x,z < 103"
         );
@@ -762,7 +820,7 @@ fn loc_anim_missing_wall_is_noop() {
     p.pos = 0;
     c.handle_packet(ServerProt::LOC_ANIM, &mut p);
     assert!(c.ingame);
-    assert!(c.world.get_wall(0, 1, 1).is_none());
+    assert!(c.world.as_deref().unwrap().get_wall(0, 1, 1).is_none());
 }
 
 // --- OBJ_ADD / OBJ_DEL / OBJ_COUNT / OBJ_REVEAL + showObject ---
@@ -793,9 +851,14 @@ fn obj_add_sets_ground_object() {
     let mut c = client();
     seed_obj(&mut c, 3, 10);
     obj_add(&mut c, 0x11, 3, 1);
-    let list = c.ground_obj[0][1][1].as_mut().expect("list");
+    let list = c.ground_obj.get_mut(0, 1, 1).expect("list");
     assert_eq!(list.head().unwrap().id, 3);
-    assert!(c.world.ground_object_at(0, 1, 1).is_some());
+    assert!(c
+        .world
+        .as_deref()
+        .unwrap()
+        .ground_object_at(0, 1, 1)
+        .is_some());
 }
 
 #[test]
@@ -809,8 +872,13 @@ fn obj_del_clears_empty_cell() {
     p.p2(3);
     p.pos = 0;
     c.handle_packet(ServerProt::OBJ_DEL, &mut p);
-    assert!(c.ground_obj[0][1][1].is_none());
-    assert!(c.world.ground_object_at(0, 1, 1).is_none());
+    assert!(c.ground_obj.get(0, 1, 1).is_none());
+    assert!(c
+        .world
+        .as_deref()
+        .unwrap()
+        .ground_object_at(0, 1, 1)
+        .is_none());
 }
 
 #[test]
@@ -827,12 +895,7 @@ fn obj_count_rewrites_matching_stack() {
     p.pos = 0;
     c.handle_packet(ServerProt::OBJ_COUNT, &mut p);
     assert_eq!(
-        c.ground_obj[0][1][1]
-            .as_mut()
-            .unwrap()
-            .head()
-            .unwrap()
-            .count,
+        c.ground_obj.get_mut(0, 1, 1).unwrap().head().unwrap().count,
         9
     );
 }
@@ -850,7 +913,7 @@ fn obj_reveal_skips_self_slot() {
     p.p2(5);
     p.pos = 0;
     c.handle_packet(ServerProt::OBJ_REVEAL, &mut p);
-    assert!(c.ground_obj[0][1][1].is_none());
+    assert!(c.ground_obj.get(0, 1, 1).is_none());
 }
 
 #[test]
@@ -866,7 +929,7 @@ fn obj_reveal_adds_for_other_pid() {
     p.p2(6);
     p.pos = 0;
     c.handle_packet(ServerProt::OBJ_REVEAL, &mut p);
-    assert!(c.ground_obj[0][1][1].is_some());
+    assert!(c.ground_obj.get(0, 1, 1).is_some());
 }
 
 #[test]
@@ -876,7 +939,12 @@ fn obj_add_headless_still_sets_world() {
     assert!(!c.draw);
     seed_obj(&mut c, 3, 10);
     obj_add(&mut c, 0x11, 3, 1);
-    assert!(c.world.ground_object_at(0, 1, 1).is_some());
+    assert!(c
+        .world
+        .as_deref()
+        .unwrap()
+        .ground_object_at(0, 1, 1)
+        .is_some());
 }
 
 // --- MAP_PROJANIM + addProjectiles ---
@@ -1134,11 +1202,16 @@ fn full_follows_clears_8x8_ground_obj_and_expires_locs() {
     let mut c = client();
     seed_obj(&mut c, 1, 1);
     c.minusedlevel = 0;
-    c.ground_obj[0][3][4] = Some({
-        let mut l = LinkList::new();
-        l.push(ClientObj::new(1, 1));
-        Box::new(l)
-    });
+    c.ground_obj.set(
+        0,
+        3,
+        4,
+        Some({
+            let mut l = LinkList::new();
+            l.push(ClientObj::new(1, 1));
+            l
+        }),
+    );
     c.loc_changes.push(LocChange {
         level: 0,
         x: 3,
@@ -1151,7 +1224,7 @@ fn full_follows_clears_8x8_ground_obj_and_expires_locs() {
     p.p1(0); // zone z
     p.pos = 0;
     c.handle_packet(ServerProt::UPDATE_ZONE_FULL_FOLLOWS, &mut p);
-    assert!(c.ground_obj[0][3][4].is_none());
+    assert!(c.ground_obj.get(0, 3, 4).is_none());
     assert_eq!(c.loc_changes.head().unwrap().end_time, 0);
 }
 
@@ -1170,11 +1243,16 @@ fn rebuild_normal_shifts_ground_obj_by_base_delta() {
     c.map_build_prev_base_x = 32;
     c.map_build_prev_base_z = 32;
     c.scene_state = 2;
-    c.ground_obj[0][20][20] = Some({
-        let mut l = LinkList::new();
-        l.push(ClientObj::new(1, 1));
-        Box::new(l)
-    });
+    c.ground_obj.set(
+        0,
+        20,
+        20,
+        Some({
+            let mut l = LinkList::new();
+            l.push(ClientObj::new(1, 1));
+            l
+        }),
+    );
     c.loc_changes.push(LocChange {
         x: 20,
         z: 20,
@@ -1186,8 +1264,8 @@ fn rebuild_normal_shifts_ground_obj_by_base_delta() {
     p.pos = 0;
     c.handle_packet(ServerProt::REBUILD_NORMAL, &mut p);
     // dx = (11-6)*8 - 32 = 40-32 = 8; last_x = x+8 so tile 12 gets old 20
-    assert!(c.ground_obj[0][12][20].is_some());
-    assert!(c.ground_obj[0][20][20].is_none());
+    assert!(c.ground_obj.get(0, 12, 20).is_some());
+    assert!(c.ground_obj.get(0, 20, 20).is_none());
     assert_eq!(c.loc_changes.head().unwrap().x, 12);
 }
 
@@ -1207,18 +1285,23 @@ fn rebuild_normal_zero_delta_preserves_ground_obj() {
     c.map_build_prev_base_x = 32;
     c.map_build_prev_base_z = 32;
     c.scene_state = 1; // != 2, so the same-zone early return is not taken
-    c.ground_obj[0][20][20] = Some({
-        let mut l = LinkList::new();
-        l.push(ClientObj::new(1, 1));
-        Box::new(l)
-    });
+    c.ground_obj.set(
+        0,
+        20,
+        20,
+        Some({
+            let mut l = LinkList::new();
+            l.push(ClientObj::new(1, 1));
+            l
+        }),
+    );
     let mut p = Packet::alloc(0);
     p.p2(10); // same zone → base 32 → dx = 0, dz = 0
     p.p2(10);
     p.pos = 0;
     c.handle_packet(ServerProt::REBUILD_NORMAL, &mut p);
     assert!(
-        c.ground_obj[0][20][20].is_some(),
+        c.ground_obj.get(0, 20, 20).is_some(),
         "zero-delta shift must not clear the cell"
     );
 }
@@ -1238,11 +1321,16 @@ fn rebuild_normal_negative_dx_shifts_descending() {
     c.map_build_prev_base_x = 32;
     c.map_build_prev_base_z = 32;
     c.scene_state = 2;
-    c.ground_obj[0][12][20] = Some({
-        let mut l = LinkList::new();
-        l.push(ClientObj::new(1, 1));
-        Box::new(l)
-    });
+    c.ground_obj.set(
+        0,
+        12,
+        20,
+        Some({
+            let mut l = LinkList::new();
+            l.push(ClientObj::new(1, 1));
+            l
+        }),
+    );
     c.loc_changes.push(LocChange {
         x: 12,
         z: 20,
@@ -1254,7 +1342,7 @@ fn rebuild_normal_negative_dx_shifts_descending() {
     p.pos = 0;
     c.handle_packet(ServerProt::REBUILD_NORMAL, &mut p);
     // last_x = x + dx = x - 8, so the value at tile 12 lands at tile 20.
-    assert!(c.ground_obj[0][20][20].is_some());
-    assert!(c.ground_obj[0][12][20].is_none());
+    assert!(c.ground_obj.get(0, 20, 20).is_some());
+    assert!(c.ground_obj.get(0, 12, 20).is_none());
     assert_eq!(c.loc_changes.head().unwrap().x, 20);
 }

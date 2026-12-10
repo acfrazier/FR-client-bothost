@@ -50,12 +50,14 @@ fn loc_changes_direct_and_enclosed_and_full_zone_expiry() {
             end_time: 92,
             ..Default::default()
         });
-        c.ground_obj[0][9][18] = Some(Box::new(client::datastruct::LinkList::new()));
-        c.ground_obj[1][9][18] = Some(Box::new(client::datastruct::LinkList::new()));
+        c.ground_obj
+            .set(0, 9, 18, Some(client::datastruct::LinkList::new()));
+        c.ground_obj
+            .set(1, 9, 18, Some(client::datastruct::LinkList::new()));
         dispatch(&mut c, 144, &[8, 16]);
         assert!(c.ingame);
-        assert!(c.ground_obj[0][9][18].is_none());
-        assert!(c.ground_obj[1][9][18].is_some());
+        assert!(c.ground_obj.get(0, 9, 18).is_none());
+        assert!(c.ground_obj.get(1, 9, 18).is_some());
         let mut node = c.loc_changes.head();
         while let Some(loc) = node {
             assert_eq!(
@@ -87,19 +89,24 @@ fn objects_direct_and_enclosed_receiver_count_mask_and_pile() {
         let before = c.gens;
         zone(&mut c, enclosed, 60, &[0x12, 0, 0, 0, 9]);
         assert_eq!(
-            c.ground_obj[0][9][18]
-                .as_mut()
+            c.ground_obj
+                .get_mut(0, 9, 18)
                 .unwrap()
                 .head()
                 .unwrap()
                 .count,
             9
         );
-        assert!(c.world.ground_object_at(0, 9, 18).is_some());
+        assert!(c
+            .world
+            .as_deref()
+            .unwrap()
+            .ground_object_at(0, 9, 18)
+            .is_some());
         zone(&mut c, enclosed, 117, &[0x12, 0x80, 0, 0, 8, 0, 12]);
         assert_eq!(
-            c.ground_obj[0][9][18]
-                .as_mut()
+            c.ground_obj
+                .get_mut(0, 9, 18)
                 .unwrap()
                 .head()
                 .unwrap()
@@ -108,8 +115,8 @@ fn objects_direct_and_enclosed_receiver_count_mask_and_pile() {
         );
         zone(&mut c, enclosed, 117, &[0x12, 0x80, 0, 0, 9, 0, 12]);
         assert_eq!(
-            c.ground_obj[0][9][18]
-                .as_mut()
+            c.ground_obj
+                .get_mut(0, 9, 18)
                 .unwrap()
                 .head()
                 .unwrap()
@@ -117,14 +124,19 @@ fn objects_direct_and_enclosed_receiver_count_mask_and_pile() {
             12
         );
         zone(&mut c, enclosed, 71, &[0x12, 0x80, 0]);
-        assert!(c.ground_obj[0][9][18].is_none());
-        assert!(c.world.ground_object_at(0, 9, 18).is_none());
+        assert!(c.ground_obj.get(0, 9, 18).is_none());
+        assert!(c
+            .world
+            .as_deref()
+            .unwrap()
+            .ground_object_at(0, 9, 18)
+            .is_none());
         zone(&mut c, enclosed, 176, &[0x12, 0, 0, 0, 7, 0, 3]);
-        assert!(c.ground_obj[0][9][18].is_none());
+        assert!(c.ground_obj.get(0, 9, 18).is_none());
         zone(&mut c, enclosed, 176, &[0x12, 0, 0, 0, 7, 0, 4]);
         assert_eq!(
-            c.ground_obj[0][9][18]
-                .as_mut()
+            c.ground_obj
+                .get_mut(0, 9, 18)
                 .unwrap()
                 .head()
                 .unwrap()
@@ -201,6 +213,8 @@ fn rebuild_translates_local_and_pending_state_and_keeps_world_until_load() {
     c.minimap_flag_x = 20;
     c.minimap_flag_z = 30;
     c.world
+        .as_deref_mut()
+        .unwrap()
         .set_decor(0, 10, 10, 0, 0, 0, 0x40000000, 0, 0, 0, 0, 0, 0, 0);
     c.loc_changes.push(client::dash3d::LocChange {
         x: 20,
@@ -229,7 +243,7 @@ fn rebuild_translates_local_and_pending_state_and_keeps_world_until_load() {
         (12, 14)
     );
     assert_eq!((c.minimap_flag_x, c.minimap_flag_z), (12, 14));
-    assert!(c.world.get_decor(0, 10, 10).is_some());
+    assert!(c.world.as_deref().unwrap().get_decor(0, 10, 10).is_some());
     assert!(std::sync::Arc::ptr_eq(&cache, &c.cache));
     assert_eq!(c.gens.scene, before.scene + 1);
     assert_eq!(c.gens.player, before.player + 1);
@@ -369,7 +383,7 @@ fn merge_direct_and_enclosed_attaches_local_and_remote_and_schedules() {
                 assert!(c.ingame);
                 assert_eq!(c.wave_ids[0], 3);
                 assert_eq!(c.wave_count, 1);
-                assert!(c.ground_obj[0][10][10].is_some());
+                assert!(c.ground_obj.get(0, 10, 10).is_some());
                 assert!(c.local_player.as_ref().unwrap().loc_model.is_some());
                 assert!(c.players[6].as_ref().unwrap().loc_model.is_some());
                 assert_eq!(c.gens.scene, before.scene + 1);
@@ -407,11 +421,11 @@ fn loc_anim_direct_and_enclosed_uses_primary_edge_and_southeast() {
             c.minusedlevel = 3;
             c.zone_update_x = 96;
             c.zone_update_z = 96;
-            c.groundh[3][edge][edge] = 10;
-            c.groundh[3][edge + 1][edge] = 20;
-            c.groundh[3][edge + 1][edge + 1] = 30;
-            c.groundh[3][edge][edge + 1] = 40;
-            c.world.set_decor(
+            c.groundh_mut()[3][edge][edge] = 10;
+            c.groundh_mut()[3][edge + 1][edge] = 20;
+            c.groundh_mut()[3][edge + 1][edge + 1] = 30;
+            c.groundh_mut()[3][edge][edge + 1] = 40;
+            c.world.as_deref_mut().unwrap().set_decor(
                 3,
                 edge as i32,
                 edge as i32,
@@ -429,7 +443,12 @@ fn loc_anim_direct_and_enclosed_uses_primary_edge_and_southeast() {
             );
             let pos = if edge == 102 { 0x66 } else { 0x77 };
             zone(&mut c, enclosed, 106, &[pos, 0x13, 0, 7]);
-            let d = c.world.get_decor(3, edge as i32, edge as i32).unwrap();
+            let d = c
+                .world
+                .as_deref()
+                .unwrap()
+                .get_decor(3, edge as i32, edge as i32)
+                .unwrap();
             if edge == 102 {
                 assert_eq!((d.anim_seq, d.anim_shape, d.anim_angle), (7, 4, 0));
                 assert_eq!((d.h_sw, d.h_se, d.h_ne, d.h_nw), (10, 20, 30, 40));

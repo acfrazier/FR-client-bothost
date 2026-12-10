@@ -40,6 +40,7 @@ use crate::config::if_type::{
 };
 use crate::config::seq_type::{RESTART_RESET, RESTART_RESETLOOP};
 use crate::config::{Cache, ObjType};
+use crate::core::region_cache::{LocOverlay, MapFlags, SharedRegionBase};
 use crate::core::world::LevelHeightmaps;
 use crate::core::World;
 use crate::dash3d::client_player::{recol1d, recol2d};
@@ -265,48 +266,8 @@ fn midi_backend(cache_dir: &str) -> Arc<Mutex<dyn Midi>> {
     }
 }
 
-type GroundObjCell = Option<Box<LinkList<ClientObj>>>;
-type GroundObjGrid = Box<[[[GroundObjCell; 104]; 104]; 4]>;
 type LoadedCache = (Cache, Vec<Option<Box<IfType>>>, Vec<Option<Arc<IfTypeMut>>>);
 type ProgressCb<'a> = Option<&'a mut dyn FnMut(&mut Client, &str, i32)>;
-
-/// `groundObj` grid from client-ts (`new Array(4)` of `new Array(104)` of
-/// null rows), every cell `None`. Empty cells are a fat pointer, not an
-/// inline `LinkList` (that was 3.8 MB × N clients). Assembled through
-/// `Vec` because the `array::from_fn` / const-repeat forms materialize the
-/// grid in a stack temporary, which overflows the 2 MB test-thread stack.
-fn empty_ground_obj() -> GroundObjGrid {
-    let mut rows: Vec<[GroundObjCell; 104]> = Vec::with_capacity(104 * 4);
-    for _ in 0..104 * 4 {
-        rows.push([const { None }; 104]);
-    }
-    // Length-checked box of 416 rows, then re-grouped as 4 levels of 104
-    // rows each. `[[T; 104]; 416]` and `[[[T; 104]; 104]; 4]` have the same
-    // size and alignment, so the sole-owner allocation can be re-typed
-    // without copying.
-    let boxed: Box<[[GroundObjCell; 104]; 416]> =
-        rows.into_boxed_slice().try_into().map_err(|_| ()).unwrap();
-    // SAFETY: the box holds exactly 416 row arrays, which is the same
-    // memory (size, alignment, cell layout) as 4 levels of 104 rows; the
-    // re-typed box keeps sole ownership and its drop glue walks the same
-    // cells.
-    unsafe { Box::from_raw(Box::into_raw(boxed) as *mut [[[GroundObjCell; 104]; 104]; 4]) }
-}
-
-#[cfg(test)]
-mod ground_obj_size_tests {
-    use super::empty_ground_obj;
-
-    #[test]
-    fn empty_ground_obj_grid_is_under_400kb() {
-        let g = empty_ground_obj();
-        let bytes = std::mem::size_of_val(&*g);
-        assert!(
-            bytes < 400_000,
-            "empty ground-obj cells must be fat-pointers, not inline LinkLists; got {bytes} B"
-        );
-    }
-}
 
 /// Period 274 applet size (engine `bot.html` canvas and title.dat).
 /// The title JPEG / in-game chrome are 765×503; 789×532 was leftover
@@ -743,8 +704,11 @@ mod actor_289;
 mod misc_289;
 #[path = "runtime_377.rs"]
 mod runtime_377;
+#[path = "scene_residency.rs"]
+mod scene_residency;
 #[path = "zone_289.rs"]
 mod zone_289;
+pub use scene_residency::{DerivedSlot, GroundObjects};
 
 /// Validated meaning, never a raw 274/289 opcode alias.
 enum R289Operation {
@@ -1216,25 +1180,43 @@ pub struct Client {
     /// boxed once on receive and re-applied from the same independent `Packet`.
     pub player_appearance_buffer: Vec<Option<Box<Packet>>>,
 
-    /// Scene height map, `groundh[level][x][z]` sized `[4][105][105]`; owned
-    /// here and mirrored into `world` after each `map_build` load/fade pass
-    /// (Java shares the one array; `ClientBuild` owns the write side).
-    pub groundh: LevelHeightmaps,
+    /// Scene height map, `groundh[level][x][z]` sized `[4][105][105]`,
+    /// shared with the region base the last `map_build` installed (and with
+    /// every other bot in that region). Writers go through `Arc::make_mut`.
+    pub groundh: Arc<LevelHeightmaps>,
     /// Map-land flags `mapl[level][x][z]` (`MapFlag` bits), sized
-    /// `[BuildArea.LEVELS][BuildArea.SIZE][BuildArea.SIZE]`; written by
-    /// `ClientBuild::load_ground`, read by `get_av_h` (`LinkBelow` lands in
-    /// Task 10) and the minimap (Task 7).
-    pub mapl: Vec<Vec<Vec<u8>>>,
-    pub world: World,
-    /// One collision grid per level, `CollisionMap` for the 4 build levels.
-    pub collision: [CollisionMap; 4],
+    /// `[BuildArea.LEVELS][BuildArea.SIZE][BuildArea.SIZE]`, shared with the
+    /// region base like `groundh`.
+    pub mapl: Arc<MapFlags>,
+    /// The 3D scene graph. Only a client that renders needs it: `None`
+    /// while `render_world_wanted` is false, and the simulation then reads
+    /// its locs from `region` + `loc_overlay`.
+    pub world: Option<Box<World>>,
+    /// One collision grid per level. Clean planes are the region base's
+    /// shared `Arc`s; a dynamic loc change copies only its plane.
+    pub collision: [Arc<CollisionMap>; 4],
+    /// The shared simulation result of the last `map_build`.
+    region: Arc<SharedRegionBase>,
+    /// Tiles whose locs changed since that build.
+    loc_overlay: LocOverlay,
+    /// Bumped on every applied loc change.
+    loc_generation: u64,
+    /// Bumped whenever `map_build` installs a region.
+    region_build_generation: u64,
+    /// Whether this client keeps a 3D `world` (see `set_render_world_wanted`).
+    render_world_wanted: bool,
+    /// `map_build` released the parked map bytes; `PreparedMapArchive`
+    /// re-reads them on demand.
+    map_build_data_dropped: bool,
+    /// One value a host derives from this client and shares between its
+    /// readers (see [`DerivedSlot`]).
+    pub derived: DerivedSlot,
     pub minusedlevel: i32,
     pub zone_update_x: i32,
     pub zone_update_z: i32,
-    /// `groundObj` from client-ts: per-level tile grid of loc-change
-    /// object lists, sized `[LEVELS][SIZE][SIZE]`, every cell initially
-    /// `None`. Populated by the zone task.
-    pub ground_obj: GroundObjGrid,
+    /// `groundObj` from client-ts: the object stacks on scene tiles, keyed
+    /// by `(level, x, z)`. Only occupied tiles are stored.
+    pub ground_obj: GroundObjects,
     pub loc_changes: LinkList<LocChange>,
     zone_replay_marks: ZoneReplayMarks,
     pub projectiles: LinkList<ClientProj>,
@@ -1365,10 +1347,6 @@ pub struct Client {
     pub report_abuse_mute_option: bool,
     pub report_abuse_com_id: i32,
 
-    pub dir_map: Vec<i32>,
-    pub dist_map: Vec<i32>,
-    pub route_x: Vec<i32>,
-    pub route_z: Vec<i32>,
     /// Every scene tile of the last successful `tryMove` BFS (src → dest).
     /// The `route_x`/`route_z` lists below that are only direction-change
     /// waypoints for the MOVE packet (capped at 25). Nav debug paints this
@@ -2244,11 +2222,7 @@ impl Client {
                 });
         let midi = midi_backend(resource_cache_dir);
         let jagfx = Self::unpack_jagfx(resource_cache_dir, config.lowmem, construction.revision);
-        let groundh: LevelHeightmaps =
-            vec![
-                vec![vec![0i32; (BUILD_AREA_SIZE + 1) as usize]; (BUILD_AREA_SIZE + 1) as usize];
-                BuildArea::LEVELS as usize
-            ];
+        let region = SharedRegionBase::empty();
         let mut client = Client {
             shell: {
                 let mut shell = GameShell::new();
@@ -2312,22 +2286,26 @@ impl Client {
             entity_update_ids: vec![0; MAX_PLAYER_COUNT],
             player_appearance_buffer: (0..MAX_PLAYER_COUNT).map(|_| None).collect(),
 
-            groundh: groundh.clone(),
-            mapl: vec![
-                vec![vec![0u8; BuildArea::SIZE as usize]; BuildArea::SIZE as usize];
-                BuildArea::LEVELS as usize
-            ],
-            world: World::new(groundh, BuildArea::SIZE, BuildArea::LEVELS, BuildArea::SIZE),
-            collision: [
-                CollisionMap::new(),
-                CollisionMap::new(),
-                CollisionMap::new(),
-                CollisionMap::new(),
-            ],
+            groundh: region.groundh.clone(),
+            mapl: region.mapl.clone(),
+            world: Some(Box::new(World::new(
+                (*region.groundh).clone(),
+                BuildArea::SIZE,
+                BuildArea::LEVELS,
+                BuildArea::SIZE,
+            ))),
+            collision: region.base_collision.clone(),
+            region,
+            loc_overlay: LocOverlay::default(),
+            loc_generation: 0,
+            region_build_generation: 0,
+            render_world_wanted: true,
+            map_build_data_dropped: false,
+            derived: DerivedSlot::default(),
             minusedlevel: 0,
             zone_update_x: 0,
             zone_update_z: 0,
-            ground_obj: empty_ground_obj(),
+            ground_obj: GroundObjects::default(),
             loc_changes: LinkList::new(),
             zone_replay_marks: ZoneReplayMarks::default(),
             projectiles: LinkList::new(),
@@ -2407,10 +2385,6 @@ impl Client {
             report_abuse_mute_option: false,
             report_abuse_com_id: -1,
 
-            dir_map: vec![0; BUILD_AREA_TILES],
-            dist_map: vec![0; BUILD_AREA_TILES],
-            route_x: vec![0; ROUTE_BUFFER],
-            route_z: vec![0; ROUTE_BUFFER],
             try_move_path: Vec::new(),
             try_move_nearest: 0,
             minimap_flag_x: 0,
@@ -2627,7 +2601,9 @@ impl Client {
         // A host Client starts unheaded (`draw` false); keep the mesh gate
         // in lockstep so a first map_build before observe cannot write
         // headed overlay verts.
-        client.world.overlay_mesh = client.draw;
+        if let Some(world) = client.world.as_deref_mut() {
+            world.overlay_mesh = client.draw;
+        }
         client
     }
 
@@ -5304,12 +5280,16 @@ impl Client {
             // closed-menu last-entry path uses the live click. The ground
             // answer is consumed into MOVE_GAMECLICK by `game_loop`.
             if self.is_menu_open {
-                self.world.update_mouse_picking(b - 4, c - 4);
+                if let Some(w) = self.world.as_deref_mut() {
+                    w.update_mouse_picking(b - 4, c - 4);
+                }
             } else {
-                self.world.update_mouse_picking(
-                    self.shell.mouse_click_x - 4,
-                    self.shell.mouse_click_y - 4,
-                );
+                if let Some(w) = self.world.as_deref_mut() {
+                    w.update_mouse_picking(
+                        self.shell.mouse_click_x - 4,
+                        self.shell.mouse_click_y - 4,
+                    );
+                }
             }
             if let Some(t) = self
                 .shell
@@ -5322,8 +5302,8 @@ impl Client {
                     "walk_arm",
                     &[
                         ("menu_open", self.is_menu_open as i64),
-                        ("x", self.world.click_x as i64),
-                        ("y", self.world.click_y as i64),
+                        ("x", self.world.as_deref().map_or(-1, |w| w.click_x) as i64),
+                        ("y", self.world.as_deref().map_or(-1, |w| w.click_y) as i64),
                         ("scene", self.scene_state as i64),
                     ],
                 );
@@ -5403,7 +5383,7 @@ impl Client {
         };
 
         let loc_id = (typecode >> 14) & 0x7fff;
-        let info = self.world.type_code2(self.minusedlevel, x, z, typecode);
+        let info = self.type_code2(self.minusedlevel, x, z, typecode);
         if info == -1 {
             return false;
         }
@@ -5517,6 +5497,13 @@ impl Client {
         forceapproach: i32,
         r#type: i32,
     ) -> bool {
+        let mut scratch = scene_residency::TryMoveScratch::acquire();
+        let scene_residency::TryMoveScratch {
+            dir_map,
+            dist_map,
+            route_x,
+            route_z,
+        } = &mut *scratch;
         let collision_map = &self.collision[self.minusedlevel as usize];
         let scene_width = BuildArea::SIZE;
         let scene_length = BuildArea::SIZE;
@@ -5524,30 +5511,30 @@ impl Client {
         for x in 0..scene_width {
             for z in 0..scene_length {
                 let index = Self::collision_index(x, z);
-                self.dir_map[index] = 0;
-                self.dist_map[index] = 99999999;
+                dir_map[index] = 0;
+                dist_map[index] = 99999999;
             }
         }
 
         let mut x = src_x;
         let mut z = src_z;
 
-        self.dir_map[Self::collision_index(src_x, src_z)] = 99;
-        self.dist_map[Self::collision_index(src_x, src_z)] = 0;
+        dir_map[Self::collision_index(src_x, src_z)] = 99;
+        dist_map[Self::collision_index(src_x, src_z)] = 0;
 
         let mut steps: usize = 0;
         let mut length: usize = 0;
-        self.route_x[steps] = src_x;
-        self.route_z[steps] = src_z;
+        route_x[steps] = src_x;
+        route_z[steps] = src_z;
         steps += 1;
 
         let mut arrived = false;
-        let buffer_size = self.route_x.len();
+        let buffer_size = route_x.len();
         let flags = &collision_map.flags;
 
         while length != steps {
-            x = self.route_x[length];
-            z = self.route_z[length];
+            x = route_x[length];
+            z = route_z[length];
             length = (length + 1) % buffer_size;
 
             if x == dx && z == dz {
@@ -5580,129 +5567,129 @@ impl Client {
                 break;
             }
 
-            let next_cost = self.dist_map[Self::collision_index(x, z)] + 1;
+            let next_cost = dist_map[Self::collision_index(x, z)] + 1;
 
             if x > 0 {
                 let index = Self::collision_index(x - 1, z);
-                if self.dir_map[index] == 0
+                if dir_map[index] == 0
                     && (flags[x as usize - 1][z as usize] & CollisionFlag::PL_WALK_E)
                         == CollisionFlag::_OPEN
                 {
-                    self.route_x[steps] = x - 1;
-                    self.route_z[steps] = z;
+                    route_x[steps] = x - 1;
+                    route_z[steps] = z;
                     steps = (steps + 1) % buffer_size;
-                    self.dir_map[index] = 2;
-                    self.dist_map[index] = next_cost;
+                    dir_map[index] = 2;
+                    dist_map[index] = next_cost;
                 }
             }
 
             if x < scene_width - 1 {
                 let index = Self::collision_index(x + 1, z);
-                if self.dir_map[index] == 0
+                if dir_map[index] == 0
                     && (flags[x as usize + 1][z as usize] & CollisionFlag::PL_WALK_W)
                         == CollisionFlag::_OPEN
                 {
-                    self.route_x[steps] = x + 1;
-                    self.route_z[steps] = z;
+                    route_x[steps] = x + 1;
+                    route_z[steps] = z;
                     steps = (steps + 1) % buffer_size;
-                    self.dir_map[index] = 8;
-                    self.dist_map[index] = next_cost;
+                    dir_map[index] = 8;
+                    dist_map[index] = next_cost;
                 }
             }
 
             if z > 0 {
                 let index = Self::collision_index(x, z - 1);
-                if self.dir_map[index] == 0
+                if dir_map[index] == 0
                     && (flags[x as usize][z as usize - 1] & CollisionFlag::PL_WALK_N)
                         == CollisionFlag::_OPEN
                 {
-                    self.route_x[steps] = x;
-                    self.route_z[steps] = z - 1;
+                    route_x[steps] = x;
+                    route_z[steps] = z - 1;
                     steps = (steps + 1) % buffer_size;
-                    self.dir_map[index] = 1;
-                    self.dist_map[index] = next_cost;
+                    dir_map[index] = 1;
+                    dist_map[index] = next_cost;
                 }
             }
 
             if z < scene_length - 1 {
                 let index = Self::collision_index(x, z + 1);
-                if self.dir_map[index] == 0
+                if dir_map[index] == 0
                     && (flags[x as usize][z as usize + 1] & CollisionFlag::PL_WALK_S)
                         == CollisionFlag::_OPEN
                 {
-                    self.route_x[steps] = x;
-                    self.route_z[steps] = z + 1;
+                    route_x[steps] = x;
+                    route_z[steps] = z + 1;
                     steps = (steps + 1) % buffer_size;
-                    self.dir_map[index] = 4;
-                    self.dist_map[index] = next_cost;
+                    dir_map[index] = 4;
+                    dist_map[index] = next_cost;
                 }
             }
 
             if x > 0 && z > 0 {
                 let index = Self::collision_index(x - 1, z - 1);
-                if self.dir_map[index] == 0
+                if dir_map[index] == 0
                     && (flags[x as usize - 1][z as usize - 1] & CollisionFlag::PL_WALK_NE) == 0
                     && (flags[x as usize - 1][z as usize] & CollisionFlag::PL_WALK_E)
                         == CollisionFlag::_OPEN
                     && (flags[x as usize][z as usize - 1] & CollisionFlag::PL_WALK_N)
                         == CollisionFlag::_OPEN
                 {
-                    self.route_x[steps] = x - 1;
-                    self.route_z[steps] = z - 1;
+                    route_x[steps] = x - 1;
+                    route_z[steps] = z - 1;
                     steps = (steps + 1) % buffer_size;
-                    self.dir_map[index] = 3;
-                    self.dist_map[index] = next_cost;
+                    dir_map[index] = 3;
+                    dist_map[index] = next_cost;
                 }
             }
 
             if x < scene_width - 1 && z > 0 {
                 let index = Self::collision_index(x + 1, z - 1);
-                if self.dir_map[index] == 0
+                if dir_map[index] == 0
                     && (flags[x as usize + 1][z as usize - 1] & CollisionFlag::PL_WALK_NW) == 0
                     && (flags[x as usize + 1][z as usize] & CollisionFlag::PL_WALK_W)
                         == CollisionFlag::_OPEN
                     && (flags[x as usize][z as usize - 1] & CollisionFlag::PL_WALK_N)
                         == CollisionFlag::_OPEN
                 {
-                    self.route_x[steps] = x + 1;
-                    self.route_z[steps] = z - 1;
+                    route_x[steps] = x + 1;
+                    route_z[steps] = z - 1;
                     steps = (steps + 1) % buffer_size;
-                    self.dir_map[index] = 9;
-                    self.dist_map[index] = next_cost;
+                    dir_map[index] = 9;
+                    dist_map[index] = next_cost;
                 }
             }
 
             if x > 0 && z < scene_length - 1 {
                 let index = Self::collision_index(x - 1, z + 1);
-                if self.dir_map[index] == 0
+                if dir_map[index] == 0
                     && (flags[x as usize - 1][z as usize + 1] & CollisionFlag::PL_WALK_SE) == 0
                     && (flags[x as usize - 1][z as usize] & CollisionFlag::PL_WALK_E)
                         == CollisionFlag::_OPEN
                     && (flags[x as usize][z as usize + 1] & CollisionFlag::PL_WALK_S)
                         == CollisionFlag::_OPEN
                 {
-                    self.route_x[steps] = x - 1;
-                    self.route_z[steps] = z + 1;
+                    route_x[steps] = x - 1;
+                    route_z[steps] = z + 1;
                     steps = (steps + 1) % buffer_size;
-                    self.dir_map[index] = 6;
-                    self.dist_map[index] = next_cost;
+                    dir_map[index] = 6;
+                    dist_map[index] = next_cost;
                 }
             }
 
             if x < scene_width - 1 && z < scene_length - 1 {
                 let index = Self::collision_index(x + 1, z + 1);
-                if self.dir_map[index] == 0
+                if dir_map[index] == 0
                     && (flags[x as usize + 1][z as usize + 1] & CollisionFlag::PL_WALK_SW) == 0
                     && (flags[x as usize + 1][z as usize] & CollisionFlag::PL_WALK_W)
                         == CollisionFlag::_OPEN
                     && (flags[x as usize][z as usize + 1] & CollisionFlag::PL_WALK_S)
                         == CollisionFlag::_OPEN
                 {
-                    self.route_x[steps] = x + 1;
-                    self.route_z[steps] = z + 1;
+                    route_x[steps] = x + 1;
+                    route_z[steps] = z + 1;
                     steps = (steps + 1) % buffer_size;
-                    self.dir_map[index] = 12;
-                    self.dist_map[index] = next_cost;
+                    dir_map[index] = 12;
+                    dist_map[index] = next_cost;
                 }
             }
         }
@@ -5717,8 +5704,8 @@ impl Client {
                         for pz in (dz - padding)..=(dz + padding) {
                             if px >= 0 && pz >= 0 && px < scene_width && pz < scene_length {
                                 let index = Self::collision_index(px, pz);
-                                if self.dist_map[index] < min {
-                                    min = self.dist_map[index];
+                                if dist_map[index] < min {
+                                    min = dist_map[index];
                                     x = px;
                                     z = pz;
                                     self.try_move_nearest = 1;
@@ -5741,20 +5728,20 @@ impl Client {
         // Full BFS tile list (every step dest→src, reversed to src→dest)
         // for nav debug. The waypoint loop below only records direction
         // changes for the MOVE packet.
-        self.try_move_path = Self::try_move_tiles(&self.dir_map, x, z, src_x, src_z);
+        self.try_move_path = Self::try_move_tiles(dir_map, x, z, src_x, src_z);
 
         length = 0;
-        self.route_x[length] = x;
-        self.route_z[length] = z;
+        route_x[length] = x;
+        route_z[length] = z;
         length += 1;
 
-        let mut dir = self.dir_map[Self::collision_index(x, z)];
+        let mut dir = dir_map[Self::collision_index(x, z)];
         let mut next = dir;
         while x != src_x || z != src_z {
             if next != dir {
                 dir = next;
-                self.route_x[length] = x;
-                self.route_z[length] = z;
+                route_x[length] = x;
+                route_z[length] = z;
                 length += 1;
             }
 
@@ -5770,7 +5757,7 @@ impl Client {
                 z -= 1;
             }
 
-            next = self.dir_map[Self::collision_index(x, z)];
+            next = dir_map[Self::collision_index(x, z)];
         }
 
         if length > 0 {
@@ -5778,8 +5765,8 @@ impl Client {
             let buffer_size = length.min(25);
             length -= 1;
 
-            let start_x = self.route_x[length];
-            let start_z = self.route_z[length];
+            let start_x = route_x[length];
+            let start_z = route_z[length];
 
             if let Some(t) = self
                 .shell
@@ -5809,8 +5796,8 @@ impl Client {
                         "movement_delta",
                         &[
                             ("index", i as i64),
-                            ("dx", ((self.route_x[length - i] - start_x) as i8) as i64),
-                            ("dz", ((self.route_z[length - i] - start_z) as i8) as i64),
+                            ("dx", ((route_x[length - i] - start_x) as i8) as i64),
+                            ("dz", ((route_z[length - i] - start_z) as i8) as i64),
                         ],
                     );
                 }
@@ -5823,15 +5810,11 @@ impl Client {
                     start_x + self.map_build_base_x,
                     start_z + self.map_build_base_z,
                     self.shell.key_held[5] == 1,
-                    (1..buffer_size).map(|i| {
-                        (
-                            self.route_x[length - i] - start_x,
-                            self.route_z[length - i] - start_z,
-                        )
-                    }),
+                    (1..buffer_size)
+                        .map(|i| (route_x[length - i] - start_x, route_z[length - i] - start_z)),
                 );
-                self.minimap_flag_x = self.route_x[0];
-                self.minimap_flag_z = self.route_z[0];
+                self.minimap_flag_x = route_x[0];
+                self.minimap_flag_z = route_z[0];
                 return true;
             }
 
@@ -5863,14 +5846,14 @@ impl Client {
             self.out.p2(start_x + self.map_build_base_x);
             self.out.p2(start_z + self.map_build_base_z);
 
-            self.minimap_flag_x = self.route_x[0];
-            self.minimap_flag_z = self.route_z[0];
+            self.minimap_flag_x = route_x[0];
+            self.minimap_flag_z = route_z[0];
 
             let mut i = 1;
             while i < buffer_size {
                 length -= 1;
-                self.out.p1(self.route_x[length] - start_x);
-                self.out.p1(self.route_z[length] - start_z);
+                self.out.p1(route_x[length] - start_x);
+                self.out.p1(route_z[length] - start_z);
                 i += 1;
             }
             self.out.finish_packet();
@@ -9779,9 +9762,7 @@ impl Client {
                     for z in self.zone_update_z..self.zone_update_z + 8 {
                         if (0..BuildArea::SIZE).contains(&x)
                             && (0..BuildArea::SIZE).contains(&z)
-                            && self.ground_obj[self.minusedlevel as usize][x as usize][z as usize]
-                                .take()
-                                .is_some()
+                            && self.ground_obj.take(self.minusedlevel, x, z).is_some()
                         {
                             self.show_object(x, z);
                         }
@@ -9891,6 +9872,7 @@ impl Client {
 
         self.map_build_ground_data = vec![None; regions];
         self.map_build_location_data = vec![None; regions];
+        self.reset_released_squares();
         self.map_build_index = vec![0; regions];
         self.map_build_ground_file = vec![0; regions];
         self.map_build_location_file = vec![0; regions];
@@ -10001,11 +9983,11 @@ impl Client {
                             && last_x < BuildArea::SIZE
                             && last_z < BuildArea::SIZE
                         {
-                            self.ground_obj[level as usize][last_x as usize][last_z as usize].take()
+                            self.ground_obj.take(level, last_x, last_z)
                         } else {
                             None
                         };
-                        self.ground_obj[level as usize][x as usize][z as usize] = cell;
+                        self.ground_obj.set(level, x, z, cell);
                     }
                     z += dir_z;
                 }
@@ -11171,7 +11153,11 @@ impl Client {
                         LocLayer::WALL_DECOR => {
                             // `getDecor(level, z, x)` in the TS swaps its
                             // parameter names; it indexes by tile x,z.
-                            if let Some(decor) = self.world.get_decor_mut(self.minusedlevel, x, z) {
+                            if let Some(decor) = self
+                                .world
+                                .as_deref_mut()
+                                .and_then(|w| w.get_decor_mut(self.minusedlevel, x, z))
+                            {
                                 decor.anim_seq = seq;
                                 decor.anim_shape = 4;
                                 decor.anim_angle = 0;
@@ -11180,17 +11166,17 @@ impl Client {
                                 decor.h_se = height_se;
                                 decor.h_ne = height_ne;
                                 decor.h_nw = height_nw;
-                                self.world.bump_loc_stamp(
-                                    self.minusedlevel,
-                                    x,
-                                    z,
-                                    LocLayer::WALL_DECOR,
-                                );
+                                if let Some(w) = self.world.as_deref_mut() {
+                                    w.bump_loc_stamp(self.minusedlevel, x, z, LocLayer::WALL_DECOR);
+                                }
                             }
                         }
                         LocLayer::GROUND => {
                             let shape = if shape == 11 { 10 } else { shape };
-                            if let Some(sprite) = self.world.get_scene_mut(self.minusedlevel, x, z)
+                            if let Some(sprite) = self
+                                .world
+                                .as_deref_mut()
+                                .and_then(|w| w.get_scene_mut(self.minusedlevel, x, z))
                             {
                                 sprite.anim_seq = seq;
                                 sprite.anim_shape = shape;
@@ -11203,7 +11189,11 @@ impl Client {
                             }
                         }
                         LocLayer::GROUND_DECOR => {
-                            if let Some(decor) = self.world.get_gd_mut(self.minusedlevel, x, z) {
+                            if let Some(decor) = self
+                                .world
+                                .as_deref_mut()
+                                .and_then(|w| w.get_gd_mut(self.minusedlevel, x, z))
+                            {
                                 decor.anim_seq = seq;
                                 decor.anim_shape = LocShape::GROUND_DECOR;
                                 decor.anim_angle = rotate;
@@ -11211,12 +11201,14 @@ impl Client {
                                 decor.h_se = height_se;
                                 decor.h_ne = height_ne;
                                 decor.h_nw = height_nw;
-                                self.world.bump_loc_stamp(
-                                    self.minusedlevel,
-                                    x,
-                                    z,
-                                    LocLayer::GROUND_DECOR,
-                                );
+                                if let Some(w) = self.world.as_deref_mut() {
+                                    w.bump_loc_stamp(
+                                        self.minusedlevel,
+                                        x,
+                                        z,
+                                        LocLayer::GROUND_DECOR,
+                                    );
+                                }
                             }
                         }
                         _ => {}
@@ -11230,8 +11222,7 @@ impl Client {
                 if x >= 0 && z >= 0 && x < BuildArea::SIZE && z < BuildArea::SIZE {
                     let level = self.minusedlevel as usize;
                     {
-                        let objs = self.ground_obj[level][x as usize][z as usize]
-                            .get_or_insert_with(|| Box::new(LinkList::new()));
+                        let objs = self.ground_obj.get_or_insert(level as i32, x, z);
                         objs.push(ClientObj::new(obj_type, count));
                     }
                     self.show_object(x, z);
@@ -11245,7 +11236,7 @@ impl Client {
                     // `None` means the cell held no list; TS keeps
                     // `showObject` inside the `if (objs)` block.
                     let emptied = {
-                        let objs = self.ground_obj[level][x as usize][z as usize].as_mut();
+                        let objs = self.ground_obj.get_mut(level as i32, x, z);
                         if let Some(objs) = objs {
                             let mut node = objs.head();
                             while let Some(o) = node {
@@ -11262,7 +11253,7 @@ impl Client {
                     };
                     if let Some(emptied) = emptied {
                         if emptied {
-                            self.ground_obj[level][x as usize][z as usize] = None;
+                            self.ground_obj.set(level as i32, x, z, None);
                         }
                         self.show_object(x, z);
                     }
@@ -11335,8 +11326,7 @@ impl Client {
                 {
                     let level = self.minusedlevel as usize;
                     {
-                        let objs = self.ground_obj[level][x as usize][z as usize]
-                            .get_or_insert_with(|| Box::new(LinkList::new()));
+                        let objs = self.ground_obj.get_or_insert(level as i32, x, z);
                         objs.push(ClientObj::new(id, count));
                     }
                     self.show_object(x, z);
@@ -11490,7 +11480,7 @@ impl Client {
                 if x >= 0 && z >= 0 && x < BuildArea::SIZE && z < BuildArea::SIZE {
                     let level = self.minusedlevel as usize;
                     let had_list = {
-                        let objs = self.ground_obj[level][x as usize][z as usize].as_mut();
+                        let objs = self.ground_obj.get_mut(level as i32, x, z);
                         if let Some(objs) = objs {
                             let mut node = objs.head();
                             while let Some(o) = node {
@@ -11709,7 +11699,7 @@ impl Client {
         self.clear_fullscreen_interfaces_377();
         self.last_login_377 = None;
         self.reset_packet_observations();
-        self.world.reset_map();
+        self.clear_scene_locs();
         self.projectiles.clear();
         self.spotanims.clear();
         self.loc_changes = LinkList::new();
@@ -11724,16 +11714,7 @@ impl Client {
         self.welcome_interface_id = -1;
         self.last_login_dns_display = None;
         self.social_input_open = false;
-        for level in 0..BuildArea::LEVELS {
-            for x in 0..BuildArea::SIZE {
-                for z in 0..BuildArea::SIZE {
-                    self.ground_obj[level as usize][x as usize][z as usize] = None;
-                }
-            }
-        }
-        for collision in &mut self.collision {
-            collision.reset();
-        }
+        self.ground_obj.clear();
         self.stop_midi();
         self.next_midi_song = -1;
         self.midi_song = -1;
@@ -12743,7 +12724,7 @@ impl Client {
             }
             last_typecode = typecode;
 
-            if entity_type == 2 && self.world.type_code2(self.minusedlevel, x, z, typecode) >= 0 {
+            if entity_type == 2 && self.type_code2(self.minusedlevel, x, z, typecode) >= 0 {
                 // loc: ops 4..0, then Examine; Use/TGT replace them
                 let loc = self.cache.resolve_loc(type_id as usize, &self.var);
                 if let Some(loc) = loc {
@@ -12851,7 +12832,7 @@ impl Client {
             } else if entity_type == 3 {
                 // ground objs: iterate the tile list tail->prev
                 let level = self.minusedlevel as usize;
-                let mut cell = self.ground_obj[level][x as usize][z as usize].take();
+                let mut cell = self.ground_obj.take(level as i32, x, z);
                 if let Some(objs) = cell.as_mut() {
                     let mut node = objs.tail();
                     while let Some(obj) = node {
@@ -12893,7 +12874,7 @@ impl Client {
                         node = objs.prev();
                     }
                 }
-                self.ground_obj[level][x as usize][z as usize] = cell;
+                self.ground_obj.set(level as i32, x, z, cell);
             }
         }
     }
@@ -13170,12 +13151,11 @@ impl Client {
     /// `scene_state = 2`, runs `map_build` and emits MAP_BUILD_COMPLETE.
     pub fn check_scene(&mut self) -> i32 {
         if self.map_build_region_377.is_none()
-            && (self.map_build_index.is_empty()
-                || self.map_build_ground_data.is_empty()
-                || self.map_build_location_data.is_empty())
+            && (self.map_build_index.is_empty() || !self.map_squares_known())
         {
             return -1000; // custom
         }
+        self.restore_released_squares();
 
         for i in 0..self.map_build_ground_data.len() {
             if self.map_build_ground_data[i].is_none() && self.map_build_ground_file[i] != -1 {
@@ -13238,6 +13218,9 @@ impl Client {
     /// `pub` for the `client_build` integration tests.
     pub fn scene_model_ids(&self, model_count: usize) -> Vec<bool> {
         let mut used = vec![false; model_count];
+        let Some(world) = self.world.as_deref() else {
+            return used;
+        };
         let mark = |used: &mut [bool], typecode: i32| {
             let loc_id = (typecode >> 14) & 0x7fff;
             if (loc_id as usize) >= self.cache.locs.len() {
@@ -13256,7 +13239,7 @@ impl Client {
         for level in 0..BuildArea::LEVELS {
             for x in 0..BuildArea::SIZE {
                 for z in 0..BuildArea::SIZE {
-                    let mut cursor = self.world.square(level, x, z);
+                    let mut cursor = world.square(level, x, z);
                     while let Some(tile) = cursor {
                         if let Some(w) = tile.wall.as_deref() {
                             mark(&mut used, w.typecode);
@@ -13270,7 +13253,7 @@ impl Client {
                         for i in 0..tile.sprite_count as usize {
                             if let Some(idx) = tile.sprite(i) {
                                 if let Some(sprite) =
-                                    self.world.sprites.get(idx).and_then(|s| s.as_ref())
+                                    world.sprites.get(idx).and_then(|s| s.as_ref())
                                 {
                                     if (sprite.typecode >> 29) & 0x3 == 2 {
                                         mark(&mut used, sprite.typecode);
@@ -13292,493 +13275,6 @@ impl Client {
     /// ids another slot still names — that is why stress50 walls vanished
     /// until a tele re-fetched them. Keep the snapshot.
     pub fn unload_unused_lowmem_models(&self) {}
-
-    /// `mapBuild` from client-ts (5141): reset the scene grids, decode the
-    /// requested map squares (`load_ground`/`fade_adjacent`/`load_locations`),
-    /// run `finish_build`, then re-init the texture pool and prefetch the
-    /// edge map files. The `showObject`/`locChangePostBuildCorrect` passes
-    /// are slice-2 stubs; the TS entity/clear-cache lines around them are
-    /// not ported.
-    fn map_build(&mut self) {
-        self.minimap_level = -1;
-        self.spotanims.clear();
-        self.projectiles.clear();
-        self.world.reset_map();
-
-        // Task 5 rule 6: build the render-only overlay meshes only when
-        // headed; an unheaded slot keeps the tile stamps and materializes
-        // on attach (the first paint consumes `overlay_pending`).
-        self.world.overlay_mesh = self.draw;
-
-        for level in 0..BuildArea::LEVELS {
-            self.collision[level as usize].reset();
-            if self.revision.is_377() {
-                // Java 377 Client.java:3518-3524, also when leaving an instance.
-                for row in &mut self.mapl[level as usize] {
-                    row.fill(0);
-                }
-            }
-        }
-
-        let mut build = ClientBuild::new();
-        build.low_mem = self.config.lowmem;
-        build.minusedlevel = self.minusedlevel;
-
-        // underground pass check (TS 5163-5171): the Lumbridge caves square
-        // forces high detail.
-        for &index in &self.map_build_index {
-            let x = index >> 8;
-            let z = index & 0xff;
-            if x == 33 && (71..=73).contains(&z) {
-                build.low_mem = false;
-                break;
-            }
-        }
-
-        if build.low_mem {
-            self.world.fill_base_level(self.minusedlevel);
-        } else {
-            self.world.fill_base_level(0);
-        }
-
-        if self.map_build_region_377.is_some() {
-            self.out.p1_enc(self.client_opcode(ClientProt::NO_TIMEOUT));
-            self.load_region_ground_377(&mut build);
-        } else if !self.map_build_ground_data.is_empty() {
-            self.out.p1_enc(self.client_opcode(ClientProt::NO_TIMEOUT));
-
-            for i in 0..self.map_build_ground_data.len() {
-                let x = (self.map_build_index[i] >> 8) * 64 - self.map_build_base_x;
-                let z = (self.map_build_index[i] & 0xff) * 64 - self.map_build_base_z;
-                if let Some(data) = &self.map_build_ground_data[i] {
-                    build.load_ground(
-                        &mut self.groundh,
-                        &mut self.mapl,
-                        data,
-                        (self.map_build_centre_zone_x - 6) * 8,
-                        (self.map_build_centre_zone_z - 6) * 8,
-                        x,
-                        z,
-                    );
-                }
-            }
-
-            // missing land squares fade into the neighbouring heights, but
-            // only outside the deep underground (TS 5187-5193).
-            for i in 0..self.map_build_ground_data.len() {
-                let x = (self.map_build_index[i] >> 8) * 64 - self.map_build_base_x;
-                let z = (self.map_build_index[i] & 0xff) * 64 - self.map_build_base_z;
-                if self.map_build_ground_data[i].is_none() && self.map_build_centre_zone_z < 800 {
-                    build.fade_adjacent(&mut self.groundh, z, x, 64, 64);
-                }
-            }
-        }
-
-        // Java hands `World` the one `groundh` array Client writes; mirror
-        // the decoded heights so the render pass (`render_quick_ground`)
-        // reads the same ground the camera's `get_av_h` does.
-        self.world.groundh.clone_from(&self.groundh);
-
-        if self.map_build_region_377.is_some() {
-            self.out.p1_enc(self.client_opcode(ClientProt::NO_TIMEOUT));
-            self.load_region_locations_377(&mut build);
-        } else if !self.map_build_location_data.is_empty() {
-            self.out.p1_enc(self.client_opcode(ClientProt::NO_TIMEOUT));
-
-            for i in 0..self.map_build_location_data.len() {
-                if let Some(data) = &self.map_build_location_data[i] {
-                    let x = (self.map_build_index[i] >> 8) * 64 - self.map_build_base_x;
-                    let z = (self.map_build_index[i] & 0xff) * 64 - self.map_build_base_z;
-                    build.load_locations(
-                        &self.cache,
-                        &mut self.world,
-                        &mut self.collision,
-                        &self.groundh,
-                        &self.mapl,
-                        data,
-                        x,
-                        z,
-                        self.loop_cycle,
-                    );
-                }
-            }
-        }
-
-        self.out.p1_enc(self.client_opcode(ClientProt::NO_TIMEOUT));
-
-        build.finish_build(
-            &self.cache,
-            &self.tex_average,
-            &mut self.world,
-            &mut self.collision,
-            &self.groundh,
-            &self.mapl,
-        );
-        // Keep the parked land/loc bytes: lowmem same-zone level change
-        // (ladder) re-enters `scene_state = 1` and `check_scene` rebuilds
-        // from them. `REBUILD_NORMAL` replaces the vecs on a zone change.
-
-        // The world is now re-stamped with this build's locs. The snapshot's
-        // loc family is gated on `gens.scene`, which the server bumps on the
-        // map-build packet — that can land before this local re-stamp runs.
-        // Bump it again so any snapshot read after this tick rebuilds the
-        // loc list from the fresh world, never the previous build's locs.
-        self.gens.scene += 1;
-
-        self.out.p1_enc(self.client_opcode(ClientProt::NO_TIMEOUT));
-
-        for x in 0..BuildArea::SIZE {
-            for z in 0..BuildArea::SIZE {
-                self.show_object(x, z);
-            }
-        }
-
-        self.loc_change_post_build();
-        self.build_minusedlevel = self.minusedlevel;
-
-        self.unload_unused_lowmem_models();
-
-        if let Some(od) = self.on_demand.as_mut() {
-            od.clear_prefetches();
-        }
-
-        // TS 5264-5290: prefetch the map files one zone beyond the build
-        // area's edge (the tutorial island pins a fixed 2x2 window). The
-        // TS `| 0` truncations are identity on i32 here.
-        let mut left = ((self.map_build_centre_zone_x - 6) / 8) - 1;
-        let mut right = ((self.map_build_centre_zone_x + 6) / 8) + 1;
-        let mut bottom = ((self.map_build_centre_zone_z - 6) / 8) - 1;
-        let mut top = ((self.map_build_centre_zone_z + 6) / 8) + 1;
-
-        if self.within_tutorial_island {
-            left = 49;
-            right = 50;
-            bottom = 49;
-            top = 50;
-        }
-
-        if let Some(od) = self.on_demand.as_mut() {
-            for x in left..=right {
-                for z in bottom..=top {
-                    if left == x || right == x || bottom == z || top == z {
-                        let land = od.get_map_file(x, z, 0);
-                        if land != -1 {
-                            od.prefetch(3, land);
-                        }
-                        let loc = od.get_map_file(x, z, 1);
-                        if loc != -1 {
-                            od.prefetch(3, loc);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    pub(crate) fn show_object(&mut self, x: i32, z: i32) {
-        let revision = self.revision();
-        let level = self.minusedlevel as usize;
-        if self.ground_obj[level][x as usize][z as usize].is_none() {
-            self.world.del_obj(self.minusedlevel, x, z);
-            return;
-        }
-
-        let (top, middle, bottom) = {
-            let objs = self.ground_obj[level][x as usize][z as usize]
-                .as_mut()
-                .expect("cell checked above");
-
-            // First walk: the highest-cost object is the stack top; stackable
-            // costs scale with the stack size (`count + 1`).
-            let mut top_cost = -99_999_999;
-            let mut top_id = 0;
-            let mut top_count = 0;
-            let mut has_top = false;
-            let mut node = objs.head();
-            while let Some(o) = node {
-                let id = o.id;
-                let count = o.count;
-                let typ = self.cache.obj(id as usize);
-                let mut cost = typ.cost;
-                if typ.stackable {
-                    if revision == ClientRevision::R289 {
-                        // Java int arithmetic; valid piles must not panic after
-                        // a staged zone frame has begun applying.
-                        cost = cost.wrapping_mul(count.wrapping_add(1));
-                    } else {
-                        cost *= count + 1;
-                    }
-                }
-                if cost > top_cost {
-                    top_cost = cost;
-                    top_id = id;
-                    top_count = count;
-                    has_top = true;
-                }
-                node = objs.next_node();
-            }
-            if !has_top {
-                return; // custom: TS 7591
-            }
-
-            // Second walk: re-insert the top node as the head (TS
-            // `objs.pushFront(topObj)` of the in-list node — never a
-            // duplicate).
-            let mut node = objs.head();
-            while let Some(o) = node {
-                if o.id == top_id && o.count == top_count {
-                    objs.move_last_to_front();
-                    break;
-                }
-                node = objs.next_node();
-            }
-
-            // Third walk from the head: the first other id is the bottom of
-            // the stack, the first third id the middle.
-            let top = ClientObj::new(top_id, top_count);
-            let mut bottom: Option<ClientObj> = None;
-            let mut middle: Option<ClientObj> = None;
-            let mut node = objs.head();
-            while let Some(o) = node {
-                if o.id != top.id && bottom.is_none() {
-                    bottom = Some(o.clone());
-                }
-                if o.id != top.id && middle.is_none() && matches!(&bottom, Some(b) if o.id != b.id)
-                {
-                    middle = Some(o.clone());
-                }
-                node = objs.next_node();
-            }
-            (top, middle, bottom)
-        };
-
-        let typecode = x.wrapping_add(z << 7).wrapping_add(0x6000_0000);
-        let h = get_av_h(
-            &self.groundh,
-            &self.mapl,
-            x * 128 + 64,
-            z * 128 + 64,
-            self.minusedlevel,
-        );
-        self.world.set_obj(
-            x,
-            z,
-            h,
-            self.minusedlevel,
-            typecode,
-            Some((top.id, top.count)),
-            middle.map(|o| (o.id, o.count)),
-            bottom.map(|o| (o.id, o.count)),
-        );
-    }
-
-    /// `locChangePostBuildCorrect()` from client-ts (7422): reconcile the
-    /// pending loc-change queue with the fresh scene. Permanent changes
-    /// (`end_time == -1`) re-snapshot the old appearance and become due
-    /// next tick; timed ones are dropped.
-    pub(crate) fn loc_change_post_build(&mut self) {
-        let mut node = self.loc_changes.head();
-        while let Some(loc) = node {
-            if loc.end_time == -1 {
-                loc.start_time = 0;
-                Self::loc_change_set_old(&self.world, loc);
-            } else {
-                self.loc_changes.unlink_last();
-            }
-            node = self.loc_changes.next_node();
-        }
-    }
-
-    /// `locChangeSetOld(loc)` from client-ts (7433): snapshot the tile's
-    /// current appearance onto a loc-change node. Takes `&World` so the
-    /// caller can pass a node already owned by `loc_changes` (the
-    /// field-disjoint borrow) or a local not yet pushed.
-    fn loc_change_set_old(world: &World, loc: &mut LocChange) {
-        let mut typecode = 0;
-        let mut other_id = -1;
-        let mut other_shape = 0;
-        let mut other_angle = 0;
-
-        if loc.layer == LocLayer::WALL {
-            typecode = world.wall_type(loc.level, loc.x, loc.z);
-        } else if loc.layer == LocLayer::WALL_DECOR {
-            // TS `decorType(level, z, x)` swaps its parameter names but
-            // indexes `squares[level][x][z]`; call with tile x, z.
-            typecode = world.decor_type(loc.level, loc.x, loc.z);
-        } else if loc.layer == LocLayer::GROUND {
-            typecode = world.scene_type(loc.level, loc.x, loc.z);
-        } else if loc.layer == LocLayer::GROUND_DECOR {
-            typecode = world.gd_type(loc.level, loc.x, loc.z);
-        }
-
-        if typecode != 0 {
-            let other_info = world.type_code2(loc.level, loc.x, loc.z, typecode);
-            other_id = (typecode >> 14) & 0x7fff;
-            other_shape = other_info & 0x1f;
-            other_angle = other_info >> 6;
-        }
-
-        loc.old_type = other_id;
-        loc.old_shape = other_shape;
-        loc.old_angle = other_angle;
-    }
-
-    /// `locChangeCreate(level, x, z, layer, type, shape, angle, startTime,
-    /// endTime)` from client-ts (7396): reuse the tile's queued node when
-    /// one exists, otherwise snapshot the old appearance and push a new one.
-    #[allow(clippy::field_reassign_with_default, clippy::too_many_arguments)]
-    fn loc_change_create(
-        &mut self,
-        level: i32,
-        x: i32,
-        z: i32,
-        layer: i32,
-        r#type: i32,
-        shape: i32,
-        angle: i32,
-        start_time: i32,
-        end_time: i32,
-    ) {
-        let mut next = self.loc_changes.head();
-        while let Some(loc) = next {
-            if loc.level == self.minusedlevel && loc.x == x && loc.z == z && loc.layer == layer {
-                loc.new_type = r#type;
-                loc.new_shape = shape;
-                loc.new_angle = angle;
-                loc.start_time = start_time;
-                loc.end_time = end_time;
-                return;
-            }
-            next = self.loc_changes.next_node();
-        }
-
-        let mut loc = LocChange::default();
-        loc.level = level;
-        loc.layer = layer;
-        loc.x = x;
-        loc.z = z;
-        Self::loc_change_set_old(&self.world, &mut loc);
-        loc.new_type = r#type;
-        loc.new_shape = shape;
-        loc.new_angle = angle;
-        loc.start_time = start_time;
-        loc.end_time = end_time;
-        self.loc_changes.push(loc);
-    }
-
-    /// `locChangeUnchecked(level, layer, x, z, id, shape, angle)` from
-    /// client-ts (7497): delete whatever occupies the tile on that layer
-    /// (plus its collision), then place `id` when non-negative. The GROUND
-    /// overflow check returns after the world delete, before any collision
-    /// or placement work.
-    #[allow(clippy::too_many_arguments)]
-    fn loc_change_unchecked(
-        &mut self,
-        level: i32,
-        layer: i32,
-        x: i32,
-        z: i32,
-        id: i32,
-        shape: i32,
-        angle: i32,
-    ) {
-        if x < 1 || z < 1 || x > 102 || z > 102 {
-            return;
-        }
-
-        if self.config.lowmem && level != self.minusedlevel {
-            return;
-        }
-
-        let mut typecode = 0;
-        if layer == LocLayer::WALL {
-            typecode = self.world.wall_type(level, x, z);
-        } else if layer == LocLayer::WALL_DECOR {
-            // TS `decorType(level, z, x)` swaps its parameter names but
-            // indexes `squares[level][x][z]`; call with tile x, z.
-            typecode = self.world.decor_type(level, x, z);
-        } else if layer == LocLayer::GROUND {
-            typecode = self.world.scene_type(level, x, z);
-        } else if layer == LocLayer::GROUND_DECOR {
-            typecode = self.world.gd_type(level, x, z);
-        }
-
-        if typecode != 0 {
-            let other_info = self.world.type_code2(level, x, z, typecode);
-            let other_id = (typecode >> 14) & 0x7fff;
-            let other_shape = other_info & 0x1f;
-            let other_angle = other_info >> 6;
-
-            if layer == LocLayer::WALL {
-                self.world.del_wall(level, x, z);
-
-                let r#type = self.cache.loc(other_id as usize);
-                if r#type.blockwalk {
-                    self.collision[level as usize].del_wall(
-                        x,
-                        z,
-                        other_shape,
-                        other_angle,
-                        r#type.blockrange,
-                    );
-                }
-            } else if layer == LocLayer::WALL_DECOR {
-                self.world.del_decor(level, x, z);
-            } else if layer == LocLayer::GROUND {
-                self.world.del_loc(level, x, z);
-
-                let r#type = self.cache.loc(other_id as usize);
-                if x + r#type.width > BuildArea::SIZE - 1
-                    || z + r#type.width > BuildArea::SIZE - 1
-                    || x + r#type.length > BuildArea::SIZE - 1
-                    || z + r#type.length > BuildArea::SIZE - 1
-                {
-                    return;
-                }
-
-                if r#type.blockwalk {
-                    self.collision[level as usize].del_loc(
-                        x,
-                        z,
-                        r#type.width,
-                        r#type.length,
-                        other_angle,
-                        r#type.blockrange,
-                    );
-                }
-            } else if layer == LocLayer::GROUND_DECOR {
-                self.world.del_ground_decor(level, x, z);
-
-                let r#type = self.cache.loc(other_id as usize);
-                if r#type.blockwalk && r#type.active {
-                    self.collision[level as usize].unblock_ground(x, z);
-                }
-            }
-        }
-
-        if id >= 0 {
-            let mut tile_level = level;
-            if level < 3 && (self.mapl[1][x as usize][z as usize] as i32 & MapFlag::LINK_BELOW) != 0
-            {
-                tile_level = level + 1;
-            }
-
-            ClientBuild::change_loc_unchecked(
-                &self.cache,
-                &mut self.world,
-                Some(&mut self.collision[level as usize]),
-                &self.groundh,
-                level,
-                x,
-                z,
-                id,
-                shape,
-                angle,
-                tile_level,
-                self.loop_cycle,
-            );
-        }
-    }
 
     /// `locChangeDoQueue()` from client-ts (7465): step the loc-change
     /// queue. Once the scene is ready (`scene_state == 2`), apply the new
@@ -14091,8 +13587,10 @@ impl Client {
         }
         let fullscreen_input = self.fullscreen_interface_id_0 != -1;
         if fullscreen_input {
-            self.world.ground_x = -1;
-            self.world.ground_z = -1;
+            if let Some(world) = self.world.as_deref_mut() {
+                world.ground_x = -1;
+                world.ground_z = -1;
+            }
             if !self.is_menu_open {
                 self.build_minimenu();
             }
@@ -14108,14 +13606,20 @@ impl Client {
         self.handle_chat_input();
         // consume the previous frame's `World` ground pick (TS 2310-2323)
         // into a MOVE_GAMECLICK walk, then the click passes
-        if self.world.ground_x != -1 {
+        let ground_pick = self
+            .world
+            .as_deref_mut()
+            .filter(|world| world.ground_x != -1)
+            .map(|world| {
+                let pick = (world.ground_x, world.ground_z);
+                world.ground_x = -1;
+                pick
+            });
+        if let Some((ground_x, ground_z)) = ground_pick {
             let src = self
                 .local_player
                 .as_ref()
                 .map(|p| (p.route_x[0], p.route_z[0]));
-            let ground_x = self.world.ground_x;
-            let ground_z = self.world.ground_z;
-            self.world.ground_x = -1;
             if let Some(t) = self
                 .shell
                 .ground_trace
@@ -14629,7 +14133,9 @@ impl Client {
         // Live attach (panel `set_draw(true)` after an unheaded first
         // scene) must flip the same flag so later `set_ground` writes
         // overlay verts, not stamps-only.
-        self.world.overlay_mesh = draw;
+        if let Some(world) = self.world.as_deref_mut() {
+            world.overlay_mesh = draw;
+        }
         // The minimap pixmap lives on the `Renderer`. Draw-off drops that
         // head; dirty the latch so the next attach recomposes from stamps.
         if !draw {

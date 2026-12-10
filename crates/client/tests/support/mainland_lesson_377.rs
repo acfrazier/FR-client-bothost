@@ -83,7 +83,11 @@ pub(super) fn ground_state(c: &Client) -> Vec<Value> {
     (0..104)
         .flat_map(|x| (0..104).map(move |z| (x, z)))
         .filter_map(|(x, z)| {
-            let ground = c.world.ground_object_at(c.minusedlevel, x, z)?;
+            let ground = c
+                .world
+                .as_deref()
+                .unwrap()
+                .ground_object_at(c.minusedlevel, x, z)?;
             let stack = [ground.top, ground.middle, ground.bottom]
                 .into_iter()
                 .flatten()
@@ -169,10 +173,10 @@ fn loaded_location(
                 continue;
             }
             for code in [
-                c.world.wall_type(c.minusedlevel, x, z),
-                c.world.decor_type(c.minusedlevel, x, z),
-                c.world.scene_type(c.minusedlevel, x, z),
-                c.world.gd_type(c.minusedlevel, x, z),
+                c.world.as_deref().unwrap().wall_type(c.minusedlevel, x, z),
+                c.world.as_deref().unwrap().decor_type(c.minusedlevel, x, z),
+                c.world.as_deref().unwrap().scene_type(c.minusedlevel, x, z),
+                c.world.as_deref().unwrap().gd_type(c.minusedlevel, x, z),
             ] {
                 if code == 0 {
                     continue;
@@ -493,7 +497,11 @@ fn ground_item(c: &Client, object: i32) -> Option<(i32, i32, i32)> {
     (0..104)
         .flat_map(|x| (0..104).map(move |z| (x, z)))
         .filter_map(|(x, z)| {
-            let ground = c.world.ground_object_at(c.minusedlevel, x, z)?;
+            let ground = c
+                .world
+                .as_deref()
+                .unwrap()
+                .ground_object_at(c.minusedlevel, x, z)?;
             [ground.top, ground.middle, ground.bottom]
                 .into_iter()
                 .flatten()
@@ -1175,6 +1183,8 @@ fn natural_lumbridge_cook_quest_and_shop_377() {
         pump_until(&mut c, &mut r, 25, |c| {
             inventory_count(c, BRONZE_SWORD) == 0
                 && c.world
+                    .as_deref()
+                    .unwrap()
                     .ground_object_at(
                         c.minusedlevel,
                         drop_tile.0 - c.map_build_base_x,

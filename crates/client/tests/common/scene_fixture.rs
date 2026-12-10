@@ -38,11 +38,16 @@ pub fn gpu_scene() -> Option<(isolation::IsolatedClient, Renderer)> {
     client.cam_y = 0;
     client.cam_pitch = 512;
     client.cam_yaw = 0;
-    client.world = client::core::World::new(vec![vec![vec![2000; 105]; 105]; 4], 104, 4, 104);
-    client.world.fill_base_level(0);
+    client.world = Some(Box::new(client::core::World::new(
+        vec![vec![vec![2000; 105]; 105]; 4],
+        104,
+        4,
+        104,
+    )));
+    client.world.as_deref_mut().unwrap().fill_base_level(0);
     for x in 49..=51 {
         for z in 49..=51 {
-            client.world.set_ground(
+            client.world.as_deref_mut().unwrap().set_ground(
                 0,
                 x,
                 z,

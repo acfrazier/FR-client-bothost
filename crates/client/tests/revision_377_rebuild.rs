@@ -89,7 +89,7 @@ fn packet53_dispatches_instance_rebuild_and_shifts_java_state() {
     c.npc[0] = Some(Box::new(npc));
     let mut stack = LinkList::new();
     stack.push(ClientObj::new(0, 7));
-    c.ground_obj[0][20][20] = Some(Box::new(stack));
+    c.ground_obj.set(0, 20, 20, Some(stack));
     c.loc_changes.push(LocChange {
         x: 20,
         z: 20,
@@ -141,10 +141,10 @@ fn packet53_dispatches_instance_rebuild_and_shifts_java_state() {
         (c.npc[0].as_ref().unwrap().x, c.npc[0].as_ref().unwrap().z),
         (local.x, local.z)
     );
-    assert!(c.ground_obj[0][20][20].is_none());
+    assert!(c.ground_obj.get(0, 20, 20).is_none());
     assert_eq!(
-        c.ground_obj[0][12][28]
-            .as_mut()
+        c.ground_obj
+            .get_mut(0, 12, 28)
             .unwrap()
             .head()
             .unwrap()
@@ -346,7 +346,13 @@ fn java_rotated_land_and_non_square_locations_build_at_destination_planes() {
     {
         let (x, z) = terrain;
         assert_eq!(c.groundh[0][x][z], -56);
-        assert_eq!(c.world.groundh_at(0, x as i32, z as i32), -56);
+        assert_eq!(
+            c.world
+                .as_deref()
+                .unwrap()
+                .groundh_at(0, x as i32, z as i32),
+            -56
+        );
         assert_eq!(c.mapl[0][x][z], 1);
         let (width, length) = if rotation & 1 == 0 { (3, 2) } else { (2, 3) };
         for x in loc.0..loc.0 + width {
@@ -402,8 +408,8 @@ fn empty_and_missing_source_templates_clear_stale_terrain_and_finish_loading() {
         let mut c = client();
         for level in 0..4 {
             for x in 0..104 {
-                c.mapl[level][x].fill(7);
-                c.groundh[level][x].fill(-123);
+                c.mapl_mut()[level][x].fill(7);
+                c.groundh_mut()[level][x].fill(-123);
             }
         }
         dispatch(&mut c, 53, frame(400, 401, &slots));

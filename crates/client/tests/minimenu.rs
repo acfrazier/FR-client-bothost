@@ -122,7 +122,7 @@ fn left_click_off_menu_rows_dismisses_without_selecting_an_action() {
     c.mouse_loop();
 
     assert!(!c.is_menu_open);
-    assert!(!c.world.click);
+    assert!(!c.world.as_deref().unwrap().click);
 }
 
 #[test]
@@ -236,8 +236,10 @@ fn r289_examine_uses_single_form_loc() {
     Arc::get_mut(&mut c.cache).unwrap().locs[1].op =
         vec![Some("Chop".into()), None, None, None, None];
     c.world
+        .as_deref_mut()
+        .unwrap()
         .add_scenery(0, x, z, 0, typecode, 0, 1, 1, 0, 0, 0, 0, 0);
-    assert!(c.world.type_code2(0, x, z, typecode) >= 0);
+    assert!(c.world.as_deref().unwrap().type_code2(0, x, z, typecode) >= 0);
     c.add_world_options();
     let actions: Vec<i32> = (0..c.menu_num_entries)
         .map(|i| c.menu_action[i as usize])
@@ -286,8 +288,10 @@ fn r289_examine_uses_the_selected_multiloc_form() {
     c.pick_count = 1;
     c.pick_typecodes[0] = typecode;
     c.world
+        .as_deref_mut()
+        .unwrap()
         .add_scenery(0, x, z, 0, typecode, 0, 1, 1, 0, 0, 0, 0, 0);
-    assert!(c.world.type_code2(0, x, z, typecode) >= 0);
+    assert!(c.world.as_deref().unwrap().type_code2(0, x, z, typecode) >= 0);
 
     c.add_world_options();
 
@@ -484,7 +488,7 @@ fn add_world_options_obj_take_and_examine_from_pick() {
     let mut objs = LinkList::new();
     objs.push(ClientObj::new(7, 1)); // tail
     objs.push(ClientObj::new(6, 1)); // head
-    c.ground_obj[0][x as usize][z as usize] = Some(Box::new(objs));
+    c.ground_obj.set(0, x, z, Some(objs));
     c.add_world_options();
     let actions: Vec<i32> = (0..c.menu_num_entries)
         .map(|i| c.menu_action[i as usize])
@@ -526,7 +530,7 @@ fn add_world_options_skips_duplicate_typecodes() {
     Arc::get_mut(&mut c.cache).unwrap().objs[7].name = "Coins".into();
     let mut objs = LinkList::new();
     objs.push(ClientObj::new(7, 1));
-    c.ground_obj[0][4][5] = Some(Box::new(objs));
+    c.ground_obj.set(0, 4, 5, Some(objs));
     c.add_world_options();
     let examines: i32 = (0..c.menu_num_entries)
         .filter(|&i| c.menu_action[i as usize] == MiniMenuAction::OP_OBJ6)
@@ -1091,7 +1095,10 @@ fn left_click_on_open_menu_row_fires_option_and_closes() {
     c.shell.latch_click();
     c.mouse_loop();
     assert!(!c.is_menu_open);
-    assert!(c.world.click, "the Walk row fires doAction(WALK)");
+    assert!(
+        c.world.as_deref().unwrap().click,
+        "the Walk row fires doAction(WALK)"
+    );
 }
 
 // ---- Task 5: friends/ignore/PM menu options ----

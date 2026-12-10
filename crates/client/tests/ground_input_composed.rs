@@ -47,11 +47,16 @@ fn fixture_revision(gpu: bool, revision: ClientRevision) -> (isolation::Isolated
     c.cam_y = 0;
     c.cam_pitch = 512;
     c.cam_yaw = 0;
-    c.world = client::core::World::new(vec![vec![vec![2000; 105]; 105]; 4], 104, 4, 104);
-    c.world.fill_base_level(0);
+    c.world = Some(Box::new(client::core::World::new(
+        vec![vec![vec![2000; 105]; 105]; 4],
+        104,
+        4,
+        104,
+    )));
+    c.world.as_deref_mut().unwrap().fill_base_level(0);
     for x in 49..=51 {
         for z in 49..=51 {
-            c.world.set_ground(
+            c.world.as_deref_mut().unwrap().set_ground(
                 0,
                 x,
                 z,
@@ -120,7 +125,7 @@ fn composed(gpu: bool, menu: bool, oblique: bool, blocked: bool) {
         for x in 49..=51 {
             for z in 49..=51 {
                 if (x, z) != (50, 50) {
-                    c.collision[0].block_ground(x, z);
+                    c.collision_mut(0).block_ground(x, z);
                 }
             }
         }
@@ -135,7 +140,7 @@ fn composed(gpu: bool, menu: bool, oblique: bool, blocked: bool) {
     tick(&mut c);
     if menu {
         assert!(c.is_menu_open);
-        assert!(!c.world.click);
+        assert!(!c.world.as_deref().unwrap().click);
         draw(&mut c, &mut r, gpu);
         // Select the real top menu row; WALK must use the saved ground
         // coordinates, not this different row-selection position.
@@ -146,13 +151,32 @@ fn composed(gpu: bool, menu: bool, oblique: bool, blocked: bool) {
         tick(&mut c);
         assert!(!c.is_menu_open);
     }
-    assert!(c.world.click, "input must arm terrain picking");
-    assert_eq!((c.world.click_x, c.world.click_y), (256, 134));
-    assert_eq!(c.world.ground_x, -1, "no synthetic ground answer");
+    assert!(
+        c.world.as_deref().unwrap().click,
+        "input must arm terrain picking"
+    );
+    assert_eq!(
+        (
+            c.world.as_deref().unwrap().click_x,
+            c.world.as_deref().unwrap().click_y
+        ),
+        (256, 134)
+    );
+    assert_eq!(
+        c.world.as_deref().unwrap().ground_x,
+        -1,
+        "no synthetic ground answer"
+    );
     let before = c.out.pos; // retain real click telemetry; no buffer reset
     draw(&mut c, &mut r, gpu);
-    assert_eq!((c.world.ground_x, c.world.ground_z), (50, 51));
-    assert!(!c.world.click);
+    assert_eq!(
+        (
+            c.world.as_deref().unwrap().ground_x,
+            c.world.as_deref().unwrap().ground_z
+        ),
+        (50, 51)
+    );
+    assert!(!c.world.as_deref().unwrap().click);
     assert_eq!(
         c.out.pos, before,
         "render must defer movement to simulation"
@@ -184,7 +208,7 @@ fn composed(gpu: bool, menu: bool, oblique: bool, blocked: bool) {
         "gpu={gpu} menu={menu} oblique={oblique} blocked={blocked}: picked (50,51), emitted {:?}",
         &c.out.data()[before..c.out.pos]
     );
-    assert_eq!(c.world.ground_x, -1);
+    assert_eq!(c.world.as_deref().unwrap().ground_x, -1);
     assert_eq!(c.cross_mode, 1);
     let after_movement = c.out.pos;
     draw(&mut c, &mut r, gpu);
@@ -287,9 +311,9 @@ fn trace_no_pick_control() {
     r.game_draw(&mut c);
     c.shell.apply_mouse_down(1, 20, 20);
     tick(&mut c);
-    assert!(c.world.click);
+    assert!(c.world.as_deref().unwrap().click);
     r.game_draw(&mut c);
-    assert_eq!(c.world.ground_x, -1);
+    assert_eq!(c.world.as_deref().unwrap().ground_x, -1);
     for _ in 0..3 {
         tick(&mut c);
         r.game_draw(&mut c);
@@ -305,7 +329,7 @@ fn trace_pending_control() {
     c.shell.apply_mouse_down(1, 260, 138);
     tick(&mut c);
     assert!(c.tut_com_message.is_none());
-    assert!(!c.world.click);
+    assert!(!c.world.as_deref().unwrap().click);
 }
 
 #[test]
@@ -316,7 +340,7 @@ fn trace_missing_latch_control() {
     draw(&mut c, &mut r, false);
     c.shell.apply_mouse_down(1, 260, 138);
     c.game_loop(); // deliberately omit latch, never fake its answer
-    assert!(!c.world.click);
+    assert!(!c.world.as_deref().unwrap().click);
 }
 
 #[test]
@@ -326,12 +350,12 @@ fn trace_r274_control() {
     draw(&mut c, &mut r, false);
     c.shell.apply_mouse_down(1, 260, 138);
     tick(&mut c);
-    assert!(c.world.click);
+    assert!(c.world.as_deref().unwrap().click);
     draw(&mut c, &mut r, false);
     let before = c.out.pos;
     tick(&mut c);
     assert!(c.out.pos > before);
-    assert_eq!(c.world.ground_x, -1);
+    assert_eq!(c.world.as_deref().unwrap().ground_x, -1);
 }
 
 #[test]

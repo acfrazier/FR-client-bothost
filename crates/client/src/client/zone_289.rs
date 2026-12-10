@@ -122,11 +122,7 @@ impl ZoneFrame {
                 c.record_zone_replay_reset(x, z);
                 for tx in x..x + 8 {
                     for tz in z..z + 8 {
-                        if tile(tx, tz)
-                            && c.ground_obj[c.minusedlevel as usize][tx as usize][tz as usize]
-                                .take()
-                                .is_some()
-                        {
+                        if tile(tx, tz) && c.ground_obj.take(c.minusedlevel, tx, tz).is_some() {
                             c.show_object(tx, tz);
                         }
                     }
@@ -396,7 +392,11 @@ impl ZoneOperation {
                         c.animate_wall(x, z, shape, angle, seq, (sw, se, ne, nw));
                     }
                     LocLayer::WALL_DECOR => {
-                        if let Some(w) = c.world.get_decor_mut(level, x, z) {
+                        if let Some(w) = c
+                            .world
+                            .as_deref_mut()
+                            .and_then(|w| w.get_decor_mut(level, x, z))
+                        {
                             w.anim_seq = seq;
                             w.anim_shape = 4;
                             w.anim_angle = 0;
@@ -404,11 +404,17 @@ impl ZoneOperation {
                             w.h_se = se;
                             w.h_ne = ne;
                             w.h_nw = nw;
-                            c.world.bump_loc_stamp(level, x, z, LocLayer::WALL_DECOR);
+                            if let Some(w) = c.world.as_deref_mut() {
+                                w.bump_loc_stamp(level, x, z, LocLayer::WALL_DECOR);
+                            }
                         }
                     }
                     LocLayer::GROUND => {
-                        if let Some(w) = c.world.get_scene_mut(level, x, z) {
+                        if let Some(w) = c
+                            .world
+                            .as_deref_mut()
+                            .and_then(|w| w.get_scene_mut(level, x, z))
+                        {
                             w.anim_seq = seq;
                             w.anim_shape = if shape == 11 { 10 } else { shape };
                             w.anim_angle = angle;
@@ -420,7 +426,11 @@ impl ZoneOperation {
                         }
                     }
                     LocLayer::GROUND_DECOR => {
-                        if let Some(w) = c.world.get_gd_mut(level, x, z) {
+                        if let Some(w) = c
+                            .world
+                            .as_deref_mut()
+                            .and_then(|w| w.get_gd_mut(level, x, z))
+                        {
                             w.anim_seq = seq;
                             w.anim_shape = 22;
                             w.anim_angle = angle;
@@ -428,7 +438,9 @@ impl ZoneOperation {
                             w.h_se = se;
                             w.h_ne = ne;
                             w.h_nw = nw;
-                            c.world.bump_loc_stamp(level, x, z, LocLayer::GROUND_DECOR);
+                            if let Some(w) = c.world.as_deref_mut() {
+                                w.bump_loc_stamp(level, x, z, LocLayer::GROUND_DECOR);
+                            }
                         }
                     }
                     _ => unreachable!(),
@@ -528,8 +540,8 @@ impl ZoneOperation {
             } => {
                 publication.scene = true;
                 if tile(x, z) && receiver != Some(c.self_slot) {
-                    c.ground_obj[c.minusedlevel as usize][x as usize][z as usize]
-                        .get_or_insert_with(|| Box::new(LinkList::new()))
+                    c.ground_obj
+                        .get_or_insert(c.minusedlevel, x, z)
                         .push(ClientObj::new(id, count));
                     c.show_object(x, z);
                 }
@@ -539,8 +551,7 @@ impl ZoneOperation {
                 if !tile(x, z) {
                     return;
                 }
-                let cell = &mut c.ground_obj[c.minusedlevel as usize][x as usize][z as usize];
-                if let Some(objs) = cell {
+                if let Some(objs) = c.ground_obj.get_mut(c.minusedlevel, x, z) {
                     let mut node = objs.head();
                     while let Some(obj) = node {
                         if obj.id == id {
@@ -550,7 +561,7 @@ impl ZoneOperation {
                         node = objs.next_node();
                     }
                     if objs.head().is_none() {
-                        *cell = None;
+                        c.ground_obj.set(c.minusedlevel, x, z, None);
                     }
                     c.show_object(x, z);
                 }
@@ -566,9 +577,7 @@ impl ZoneOperation {
                 if !tile(x, z) {
                     return;
                 }
-                if let Some(objs) =
-                    &mut c.ground_obj[c.minusedlevel as usize][x as usize][z as usize]
-                {
+                if let Some(objs) = c.ground_obj.get_mut(c.minusedlevel, x, z) {
                     let mut node = objs.head();
                     while let Some(obj) = node {
                         if obj.id == id && obj.count == old {

@@ -380,12 +380,16 @@ fn animated_frame(
     client.cam_y = 1950;
     client.cam_z = 192;
     client.cam_pitch = 128;
-    client.world = flat_world();
-    client.world.set_wall(0, 1, 2, 2000, 8, 0, 0, 0, 0, 0, 0, 0);
+    client.world = Some(Box::new(flat_world()));
+    client
+        .world
+        .as_deref_mut()
+        .unwrap()
+        .set_wall(0, 1, 2, 2000, 8, 0, 0, 0, 0, 0, 0, 0);
     renderer
         .world
         .set_wall_model(
-            &client.world,
+            client.world.as_deref().unwrap(),
             0,
             1,
             2,
@@ -1393,11 +1397,14 @@ fn composite_lands_the_scene_in_the_full_frame() {
     c.menu_y = 50;
     c.menu_width = 100;
     c.menu_height = 120;
-    c.world = flat_world();
-    c.world.set_wall(0, 1, 2, 2000, 8, 0, 0, 0, 0, 0, 0, 0);
+    c.world = Some(Box::new(flat_world()));
+    c.world
+        .as_deref_mut()
+        .unwrap()
+        .set_wall(0, 1, 2, 2000, 8, 0, 0, 0, 0, 0, 0, 0);
     r.world
         .set_wall_model(
-            &c.world,
+            c.world.as_deref().unwrap(),
             0,
             1,
             2,

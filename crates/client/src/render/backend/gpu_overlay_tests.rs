@@ -367,8 +367,21 @@ fn busy_nav_does_not_accumulate_into_retained_scene() {
     assert_eq!(backend.nav_mesh.retained_capacity(), a_nav_bytes);
 
     assert!(
-        core.world
-            .add_scenery(0, 2, 3, 0, (2 << 29) | 1, 10, 1, 1, 0, 0, 0, 0, 0,),
+        core.world.as_deref_mut().unwrap().add_scenery(
+            0,
+            2,
+            3,
+            0,
+            (2 << 29) | 1,
+            10,
+            1,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ),
         "static loc fixture must be added"
     );
     backend.nav_mesh.vertices.clear();
@@ -421,33 +434,41 @@ fn install_nav_scene_world_with_colour(core: &mut Client, ground_colour: i32) {
     core.cam_z = 0;
     core.cam_pitch = 96;
     core.cam_yaw = 0;
-    core.world = crate::core::World::new(vec![vec![vec![2000; 105]; 105]; 4], 104, 4, 104);
+    core.world = Some(Box::new(crate::core::World::new(
+        vec![vec![vec![2000; 105]; 105]; 4],
+        104,
+        4,
+        104,
+    )));
     core.set_draw(true);
-    core.world.fill_base_level(0);
+    core.world.as_deref_mut().unwrap().fill_base_level(0);
     for x in 2..=4 {
         for z in 9..=11 {
-            core.world.set_ground(
-                0,
-                x,
-                z,
-                TerrainOverlayShape::PLAIN,
-                0,
-                -1,
-                2000,
-                2000,
-                2000,
-                2000,
-                ground_colour,
-                ground_colour,
-                ground_colour,
-                ground_colour,
-                ground_colour,
-                ground_colour,
-                ground_colour,
-                ground_colour,
-                0,
-                0,
-            );
+            core.world
+                .as_deref_mut()
+                .expect(crate::render::RENDER_WORLD)
+                .set_ground(
+                    0,
+                    x,
+                    z,
+                    TerrainOverlayShape::PLAIN,
+                    0,
+                    -1,
+                    2000,
+                    2000,
+                    2000,
+                    2000,
+                    ground_colour,
+                    ground_colour,
+                    ground_colour,
+                    ground_colour,
+                    ground_colour,
+                    ground_colour,
+                    ground_colour,
+                    ground_colour,
+                    0,
+                    0,
+                );
         }
     }
 }
@@ -598,7 +619,7 @@ fn two_heads_draw_in_turn_from_one_scene_buffer() {
     for core in [&mut core_a, &mut core_b] {
         core.cam_pitch = 352;
         // Nav samples Client heights. Scene capture samples World heights.
-        for level in &mut core.groundh {
+        for level in core.groundh_mut() {
             for row in level {
                 row.fill(2000);
             }

@@ -982,7 +982,12 @@ impl Renderer {
                 Some(SceneModel::Player(player.clone()))
             };
 
-            self.world.prepare_dynamic_storage(&mut client.world)?;
+            self.world.prepare_dynamic_storage(
+                client
+                    .world
+                    .as_deref_mut()
+                    .expect(crate::render::RENDER_WORLD),
+            )?;
             if player.loc_model.is_none()
                 || client.loop_cycle < player.loc_start_cycle
                 || client.loop_cycle >= player.loc_stop_cycle
@@ -996,34 +1001,52 @@ impl Renderer {
                 }
 
                 player.y = y;
-                if let Some(index) = client.world.add_dynamic(
-                    client.minusedlevel,
-                    player.x,
-                    player.y,
-                    player.z,
-                    id,
-                    player.yaw,
-                    60,
-                    player.needs_forward_draw_padding,
-                ) {
-                    self.world.set_sprite_model(&client.world, index, model)?;
+                if let Some(index) = client
+                    .world
+                    .as_deref_mut()
+                    .expect(crate::render::RENDER_WORLD)
+                    .add_dynamic(
+                        client.minusedlevel,
+                        player.x,
+                        player.y,
+                        player.z,
+                        id,
+                        player.yaw,
+                        60,
+                        player.needs_forward_draw_padding,
+                    )
+                {
+                    self.world.set_sprite_model(
+                        client.world.as_deref().expect(crate::render::RENDER_WORLD),
+                        index,
+                        model,
+                    )?;
                 }
             } else {
                 player.low_memory = false;
                 player.y = y;
-                if let Some(index) = client.world.add_dynamic2(
-                    client.minusedlevel,
-                    player.x,
-                    player.y,
-                    player.z,
-                    player.min_tile_x,
-                    player.min_tile_z,
-                    player.max_tile_x,
-                    player.max_tile_z,
-                    id,
-                    player.yaw,
-                ) {
-                    self.world.set_sprite_model(&client.world, index, model)?;
+                if let Some(index) = client
+                    .world
+                    .as_deref_mut()
+                    .expect(crate::render::RENDER_WORLD)
+                    .add_dynamic2(
+                        client.minusedlevel,
+                        player.x,
+                        player.y,
+                        player.z,
+                        player.min_tile_x,
+                        player.min_tile_z,
+                        player.max_tile_x,
+                        player.max_tile_z,
+                        id,
+                        player.yaw,
+                    )
+                {
+                    self.world.set_sprite_model(
+                        client.world.as_deref().expect(crate::render::RENDER_WORLD),
+                        index,
+                        model,
+                    )?;
                 }
             }
         }
@@ -1093,18 +1116,32 @@ impl Renderer {
                 npc.get_temp_model(&client.cache, client.loop_cycle);
                 Some(SceneModel::Npc(npc.clone()))
             };
-            self.world.prepare_dynamic_storage(&mut client.world)?;
-            if let Some(index) = client.world.add_dynamic(
-                client.minusedlevel,
-                npc.x,
-                y,
-                npc.z,
-                typecode,
-                npc.yaw,
-                (npc.size - 1) * 64 + 60,
-                npc.needs_forward_draw_padding,
-            ) {
-                self.world.set_sprite_model(&client.world, index, model)?;
+            self.world.prepare_dynamic_storage(
+                client
+                    .world
+                    .as_deref_mut()
+                    .expect(crate::render::RENDER_WORLD),
+            )?;
+            if let Some(index) = client
+                .world
+                .as_deref_mut()
+                .expect(crate::render::RENDER_WORLD)
+                .add_dynamic(
+                    client.minusedlevel,
+                    npc.x,
+                    y,
+                    npc.z,
+                    typecode,
+                    npc.yaw,
+                    (npc.size - 1) * 64 + 60,
+                    npc.needs_forward_draw_padding,
+                )
+            {
+                self.world.set_sprite_model(
+                    client.world.as_deref().expect(crate::render::RENDER_WORLD),
+                    index,
+                    model,
+                )?;
             }
         }
         Ok(())
@@ -1542,6 +1579,7 @@ impl Renderer {
     /// the `>> 16` products; `project_x`/`project_y` are -1 when the point
     /// is off the playable scene or behind the camera (`z' < 50`).
     pub fn get_overlay_pos(&mut self, client: &mut Client, x: i32, z: i32, height: i32) {
+        client.ensure_render_world();
         let (px, py) = self.project_overlay(client, x, z, height);
         self.project_x = px;
         self.project_y = py;
@@ -1575,6 +1613,7 @@ impl Renderer {
     /// and are pushed up past each other before drawing. `coord_arrow` is a
     /// separate stub.
     pub fn entity_overlays(&mut self, client: &mut Client) -> Result<(), RenderLimit> {
+        client.ensure_render_world();
         self.chat_count = 0;
         let mut game = self.area_game.take();
         let result = (|| -> Result<(), RenderLimit> {
@@ -3917,11 +3956,11 @@ impl Renderer {
         // TS 11317-11325: ground objects, one dot per occupied tile.
         for ltx in 0..BuildArea::SIZE {
             for ltz in 0..BuildArea::SIZE {
-                if client
-                    .world
-                    .ground_object_at(client.minusedlevel, ltx, ltz)
-                    .is_some()
-                {
+                if client.world.as_deref().is_some_and(|world| {
+                    world
+                        .ground_object_at(client.minusedlevel, ltx, ltz)
+                        .is_some()
+                }) {
                     let dot_x = ltx * 4 + 2 - (player_x / 32);
                     let dot_y = ltz * 4 + 2 - (player_z / 32);
                     minimap_draw_dot(
@@ -4407,8 +4446,18 @@ impl Renderer {
             // Compose after materialize — this runs *before* `game_draw`'s
             // `prepare_scene`, and latching `minimap_level` here would freeze
             // a blank minimap until the next zone rebuild.
-            if client.world.overlay_pending {
-                self.world.materialize_overlay(&mut client.world)?;
+            if client
+                .world
+                .as_deref()
+                .expect(crate::render::RENDER_WORLD)
+                .overlay_pending
+            {
+                self.world.materialize_overlay(
+                    client
+                        .world
+                        .as_deref_mut()
+                        .expect(crate::render::RENDER_WORLD),
+                )?;
             }
             client.minimap_level = client.minusedlevel;
             self.minimap_build_buffer(client, client.minusedlevel);
@@ -4422,6 +4471,7 @@ impl Renderer {
     /// `draw_detail`), scan the ground decors for the active map-function
     /// dots, and send the anticheat cycle counter.
     pub fn minimap_build_buffer(&mut self, client: &mut Client, level: i32) {
+        client.ensure_render_world();
         let Some(mm) = self.minimap.as_mut() else {
             return;
         };
@@ -4439,7 +4489,7 @@ impl Renderer {
                     == 0
                 {
                     self.world.render_2d_ground(
-                        &client.world,
+                        client.world.as_deref().expect(crate::render::RENDER_WORLD),
                         level,
                         x,
                         z,
@@ -4455,7 +4505,7 @@ impl Renderer {
                         != 0
                 {
                     self.world.render_2d_ground(
-                        &client.world,
+                        client.world.as_deref().expect(crate::render::RENDER_WORLD),
                         level + 1,
                         x,
                         z,
@@ -4495,7 +4545,7 @@ impl Renderer {
                         == 0
                     {
                         draw_detail(
-                            &client.world,
+                            client.world.as_deref().expect(crate::render::RENDER_WORLD),
                             &client.cache,
                             mapscene,
                             &mut surface,
@@ -4513,7 +4563,7 @@ impl Renderer {
                             != 0
                     {
                         draw_detail(
-                            &client.world,
+                            client.world.as_deref().expect(crate::render::RENDER_WORLD),
                             &client.cache,
                             mapscene,
                             &mut surface,
@@ -4539,7 +4589,11 @@ impl Renderer {
 
         for x in 0..BuildArea::SIZE {
             for z in 0..BuildArea::SIZE {
-                let typecode = client.world.gd_type(client.minusedlevel, x, z);
+                let typecode = client
+                    .world
+                    .as_deref()
+                    .expect(crate::render::RENDER_WORLD)
+                    .gd_type(client.minusedlevel, x, z);
                 if typecode == 0 {
                     continue;
                 }
@@ -4847,7 +4901,13 @@ fn visit_projectiles(
                 }
                 proj.move_by(delta);
             }
-            visit(&mut client.world, proj)?;
+            visit(
+                client
+                    .world
+                    .as_deref_mut()
+                    .expect(crate::render::RENDER_WORLD),
+                proj,
+            )?;
         }
         node = client.projectiles.next_node();
     }
@@ -4870,7 +4930,13 @@ fn visit_map_anims(
             if spot.anim_complete {
                 client.spotanims.unlink_last();
             } else {
-                visit(&mut client.world, spot)?;
+                visit(
+                    client
+                        .world
+                        .as_deref_mut()
+                        .expect(crate::render::RENDER_WORLD),
+                    spot,
+                )?;
             }
         }
         node = client.spotanims.next_node();

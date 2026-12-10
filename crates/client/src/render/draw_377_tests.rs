@@ -143,8 +143,8 @@ fn fullscreen_377_routes_component_input_without_chat_or_world_actions() {
     local.entity.route_x[0] = 25;
     local.entity.route_z[0] = 25;
     client.local_player = Some(local);
-    client.world.ground_x = 26;
-    client.world.ground_z = 25;
+    client.world.as_deref_mut().unwrap().ground_x = 26;
+    client.world.as_deref_mut().unwrap().ground_z = 25;
 
     client.build_minimenu();
     assert_eq!(client.menu_num_entries, 2);
@@ -462,6 +462,8 @@ fn high_mapscene_and_mapfunction_indices_reach_minimap_rendering() {
     });
     client
         .world
+        .as_deref_mut()
+        .unwrap()
         .set_ground_decor(0, 50, 50, 0, 1, 0, 0, 0, 0, 0);
 
     let mut revision_377 = Media377::empty();

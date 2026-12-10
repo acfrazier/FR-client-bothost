@@ -205,6 +205,8 @@ fn reading_hooks_does_not_change_packet_replay() {
         let mut client = client(ClientRevision::R289);
         client
             .world
+            .as_deref_mut()
+            .unwrap()
             .set_wall(0, 49, 50, 0, 0, 0, 37 << 14, 0, 0, 0, 0, 0);
         let mut states = Vec::new();
         for (opcode, packet) in [
@@ -223,7 +225,12 @@ fn reading_hooks_does_not_change_packet_replay() {
             }
             let player = client.local_player.as_ref().unwrap();
             let at = (player.route_x[0], player.route_z[0]);
-            let world_wall_present = client.world.get_wall(0, 49, 50).is_some();
+            let world_wall_present = client
+                .world
+                .as_deref()
+                .unwrap()
+                .get_wall(0, 49, 50)
+                .is_some();
             let mut queue = Vec::new();
             client
                 .loc_changes

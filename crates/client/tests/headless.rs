@@ -161,13 +161,29 @@ fn headless_client_core_runs_sim_without_renderer() {
     // Typecode queries resolve from the sim world with no renderer: the
     // wall at (40,40), the centrepiece at (42,42), an empty tile in between.
     let wall_tc = typecode(40, 40, 0);
-    assert_eq!(c.world.wall_type(0, 40, 40), wall_tc);
-    assert_eq!(c.world.type_code2(0, 40, 40, wall_tc), 0);
-    assert_eq!(c.world.type_code2(0, 40, 40, wall_tc + 1), -1);
+    assert_eq!(c.world.as_deref().unwrap().wall_type(0, 40, 40), wall_tc);
+    assert_eq!(
+        c.world.as_deref().unwrap().type_code2(0, 40, 40, wall_tc),
+        0
+    );
+    assert_eq!(
+        c.world
+            .as_deref()
+            .unwrap()
+            .type_code2(0, 40, 40, wall_tc + 1),
+        -1
+    );
     let scene_tc = typecode(42, 42, 1);
-    assert_eq!(c.world.scene_type(0, 42, 42), scene_tc);
-    assert_eq!(c.world.type_code2(0, 42, 42, scene_tc), 10);
-    assert_eq!(c.world.wall_type(0, 45, 45), 0, "empty tile stays empty");
+    assert_eq!(c.world.as_deref().unwrap().scene_type(0, 42, 42), scene_tc);
+    assert_eq!(
+        c.world.as_deref().unwrap().type_code2(0, 42, 42, scene_tc),
+        10
+    );
+    assert_eq!(
+        c.world.as_deref().unwrap().wall_type(0, 45, 45),
+        0,
+        "empty tile stays empty"
+    );
 
     // Packet apply: UPDATE_INV_FULL resolves into the iface's inv arrays.
     c.set_iface(
@@ -211,9 +227,9 @@ fn headless_client_core_runs_sim_without_renderer() {
     c.menu_param_b[1] = 100;
     c.menu_param_c[1] = 80;
     c.doAction(1);
-    assert!(c.world.click);
-    assert_eq!(c.world.click_x, 96);
-    assert_eq!(c.world.click_y, 76);
+    assert!(c.world.as_deref().unwrap().click);
+    assert_eq!(c.world.as_deref().unwrap().click_x, 96);
+    assert_eq!(c.world.as_deref().unwrap().click_y, 76);
     c.out.pos = 0;
     assert!(
         c.tryMove(10, 10, 12, 10, false, 0, 0, 0, 0, 0, 2),

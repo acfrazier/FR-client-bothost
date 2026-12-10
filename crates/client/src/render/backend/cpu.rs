@@ -64,7 +64,20 @@ impl<'a> CpuSceneScope<'a> {
                 core.cam_pitch,
                 core.cam_yaw,
             ],
-            ground: (core.world.ground_x, core.world.ground_z, core.world.click),
+            ground: (
+                core.world
+                    .as_deref()
+                    .expect(crate::render::RENDER_WORLD)
+                    .ground_x,
+                core.world
+                    .as_deref()
+                    .expect(crate::render::RENDER_WORLD)
+                    .ground_z,
+                core.world
+                    .as_deref()
+                    .expect(crate::render::RENDER_WORLD)
+                    .click,
+            ),
             core,
             renderer,
             completed: false,
@@ -78,7 +91,12 @@ impl<'a> CpuSceneScope<'a> {
 
 impl Drop for CpuSceneScope<'_> {
     fn drop(&mut self) {
-        self.renderer.world.remove_sprites(&mut self.core.world);
+        self.renderer.world.remove_sprites(
+            self.core
+                .world
+                .as_deref_mut()
+                .expect(crate::render::RENDER_WORLD),
+        );
         if !self.completed {
             [
                 self.core.cam_x,
@@ -87,11 +105,9 @@ impl Drop for CpuSceneScope<'_> {
                 self.core.cam_pitch,
                 self.core.cam_yaw,
             ] = self.camera;
-            (
-                self.core.world.ground_x,
-                self.core.world.ground_z,
-                self.core.world.click,
-            ) = self.ground;
+            if let Some(world) = self.core.world.as_deref_mut() {
+                (world.ground_x, world.ground_z, world.click) = self.ground;
+            }
         }
     }
 }
@@ -466,7 +482,9 @@ impl RenderBackend for CpuBackend {
                 surface.cls();
                 pix3d.set_clipping(game.width, game.height);
                 world.render_all_with_varps(
-                    &mut core.world,
+                    core.world
+                        .as_deref_mut()
+                        .expect(crate::render::RENDER_WORLD),
                     pix3d,
                     &mut surface,
                     cache,
@@ -481,7 +499,11 @@ impl RenderBackend for CpuBackend {
                 )?;
                 rendered = true;
             }
-            world.remove_sprites(&mut core.world);
+            world.remove_sprites(
+                core.world
+                    .as_deref_mut()
+                    .expect(crate::render::RENDER_WORLD),
+            );
             if rendered && self.host_retention_enabled() {
                 if let Some(game) = r.area_game.as_ref() {
                     self.capture_clean(&game.pixels, [eye_x, eye_y, eye_z, eye_pitch, eye_yaw]);
@@ -514,7 +536,11 @@ impl RenderBackend for CpuBackend {
             Ok(())
         })();
         if let Err(error) = result {
-            r.world.remove_sprites(&mut core.world);
+            r.world.remove_sprites(
+                core.world
+                    .as_deref_mut()
+                    .expect(crate::render::RENDER_WORLD),
+            );
             [
                 core.cam_x,
                 core.cam_y,
@@ -522,7 +548,9 @@ impl RenderBackend for CpuBackend {
                 core.cam_pitch,
                 core.cam_yaw,
             ] = camera_before;
-            (core.world.ground_x, core.world.ground_z, core.world.click) = ground_before;
+            if let Some(world) = core.world.as_deref_mut() {
+                (world.ground_x, world.ground_z, world.click) = ground_before;
+            }
             self.recover_scene(core, r, error);
         }
         cleanup.completed = result.is_ok();

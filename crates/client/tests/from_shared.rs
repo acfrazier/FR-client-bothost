@@ -82,7 +82,7 @@ fn from_shared_reuses_one_arc_without_unpack() {
     assert!(!b.error_loading);
     assert!(!a.draw, "host construct starts unheaded");
     assert!(
-        !a.world.overlay_mesh,
+        !a.world.as_deref().unwrap().overlay_mesh,
         "unheaded construct must not default overlay_mesh on (World::new does for unit tests)"
     );
     // hide stays per-client: a's write goes to a's dense `IfTypeMut`

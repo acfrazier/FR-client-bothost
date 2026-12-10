@@ -465,8 +465,8 @@ fn walk_consume_sets_cross_mode_1() {
     let mut c = client();
     c.ingame = true;
     c.local_player = Some(ClientPlayer::at(5, 5));
-    c.world.ground_x = 6;
-    c.world.ground_z = 5;
+    c.world.as_deref_mut().unwrap().ground_x = 6;
+    c.world.as_deref_mut().unwrap().ground_z = 5;
     c.shell.mouse_click_x = 100;
     c.shell.mouse_click_y = 80;
     c.game_loop();

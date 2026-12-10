@@ -411,10 +411,10 @@ fn location_typecode(c: &Client, x: i32, z: i32, first_option: &str) -> Option<i
         return None;
     }
     [
-        c.world.wall_type(c.minusedlevel, x, z),
-        c.world.decor_type(c.minusedlevel, x, z),
-        c.world.scene_type(c.minusedlevel, x, z),
-        c.world.gd_type(c.minusedlevel, x, z),
+        c.world.as_deref().unwrap().wall_type(c.minusedlevel, x, z),
+        c.world.as_deref().unwrap().decor_type(c.minusedlevel, x, z),
+        c.world.as_deref().unwrap().scene_type(c.minusedlevel, x, z),
+        c.world.as_deref().unwrap().gd_type(c.minusedlevel, x, z),
     ]
     .into_iter()
     .find(|code| {
@@ -432,7 +432,12 @@ fn location_typecode(c: &Client, x: i32, z: i32, first_option: &str) -> Option<i
             if anchor_x < 0 || anchor_z < 0 {
                 continue;
             }
-            let Some(scene) = c.world.get_scene(c.minusedlevel, anchor_x, anchor_z) else {
+            let Some(scene) =
+                c.world
+                    .as_deref()
+                    .unwrap()
+                    .get_scene(c.minusedlevel, anchor_x, anchor_z)
+            else {
                 continue;
             };
             if scene.max_tile_x >= x
@@ -507,10 +512,10 @@ fn scene_location(c: &Client, location: i32) -> Option<(i32, i32, i32)> {
         .flat_map(|x| (0..104).map(move |z| (x, z)))
         .filter_map(|(x, z)| {
             [
-                c.world.wall_type(c.minusedlevel, x, z),
-                c.world.decor_type(c.minusedlevel, x, z),
-                c.world.scene_type(c.minusedlevel, x, z),
-                c.world.gd_type(c.minusedlevel, x, z),
+                c.world.as_deref().unwrap().wall_type(c.minusedlevel, x, z),
+                c.world.as_deref().unwrap().decor_type(c.minusedlevel, x, z),
+                c.world.as_deref().unwrap().scene_type(c.minusedlevel, x, z),
+                c.world.as_deref().unwrap().gd_type(c.minusedlevel, x, z),
             ]
             .into_iter()
             .find(|code| *code != 0 && ((*code >> 14) & 0x7fff) == location)

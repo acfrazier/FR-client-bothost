@@ -204,10 +204,10 @@ fn find_location(
                 continue;
             }
             let codes = [
-                c.world.wall_type(c.minusedlevel, x, z),
-                c.world.decor_type(c.minusedlevel, x, z),
-                c.world.scene_type(c.minusedlevel, x, z),
-                c.world.gd_type(c.minusedlevel, x, z),
+                c.world.as_deref().unwrap().wall_type(c.minusedlevel, x, z),
+                c.world.as_deref().unwrap().decor_type(c.minusedlevel, x, z),
+                c.world.as_deref().unwrap().scene_type(c.minusedlevel, x, z),
+                c.world.as_deref().unwrap().gd_type(c.minusedlevel, x, z),
             ];
             for (layer, code) in codes.into_iter().enumerate() {
                 if code == 0 {
@@ -262,18 +262,26 @@ fn location_animation(c: &Client) -> Value {
     let animation = match location.layer {
         0 => c
             .world
+            .as_deref()
+            .unwrap()
             .get_wall(c.minusedlevel, local_x, local_z)
             .map(|object| (object.anim_seq, object.anim_shape, object.anim_angle)),
         1 => c
             .world
+            .as_deref()
+            .unwrap()
             .get_decor(c.minusedlevel, local_x, local_z)
             .map(|object| (object.anim_seq, object.anim_shape, object.anim_angle)),
         2 => c
             .world
+            .as_deref()
+            .unwrap()
             .get_scene(c.minusedlevel, local_x, local_z)
             .map(|object| (object.anim_seq, object.anim_shape, object.anim_angle)),
         3 => c
             .world
+            .as_deref()
+            .unwrap()
             .get_gd(c.minusedlevel, local_x, local_z)
             .map(|object| (object.anim_seq, object.anim_shape, object.anim_angle)),
         _ => None,

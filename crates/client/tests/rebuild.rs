@@ -107,8 +107,8 @@ fn load_ground_opcode_zero_uses_perlin_terrain() {
     {
         let client = &mut *c;
         build.load_ground(
-            &mut client.groundh,
-            &mut client.mapl,
+            std::sync::Arc::<client::core::world::LevelHeightmaps>::make_mut(&mut client.groundh),
+            std::sync::Arc::<Vec<Vec<Vec<u8>>>>::make_mut(&mut client.mapl),
             map.data(),
             352,
             352,
@@ -147,8 +147,8 @@ fn load_ground_opcode_one_sets_explicit_height() {
     {
         let client = &mut *c;
         build.load_ground(
-            &mut client.groundh,
-            &mut client.mapl,
+            std::sync::Arc::<client::core::world::LevelHeightmaps>::make_mut(&mut client.groundh),
+            std::sync::Arc::<Vec<Vec<Vec<u8>>>>::make_mut(&mut client.mapl),
             map.data(),
             352,
             352,
@@ -175,7 +175,15 @@ fn load_ground_writes_client_mapl_flags() {
     let mut src = vec![0u8; 4 * 64 * 64];
     {
         let client = &mut *c;
-        ClientBuild::new().load_ground(&mut client.groundh, &mut client.mapl, &src, 0, 0, 0, 0);
+        ClientBuild::new().load_ground(
+            std::sync::Arc::<client::core::world::LevelHeightmaps>::make_mut(&mut client.groundh),
+            std::sync::Arc::<Vec<Vec<Vec<u8>>>>::make_mut(&mut client.mapl),
+            &src,
+            0,
+            0,
+            0,
+            0,
+        );
     }
     assert_eq!(c.mapl[0][0][0], 0);
 
@@ -186,7 +194,15 @@ fn load_ground_writes_client_mapl_flags() {
     src[0] = 50;
     {
         let client = &mut *c;
-        ClientBuild::new().load_ground(&mut client.groundh, &mut client.mapl, &src, 0, 0, 0, 0);
+        ClientBuild::new().load_ground(
+            std::sync::Arc::<client::core::world::LevelHeightmaps>::make_mut(&mut client.groundh),
+            std::sync::Arc::<Vec<Vec<Vec<u8>>>>::make_mut(&mut client.mapl),
+            &src,
+            0,
+            0,
+            0,
+            0,
+        );
     }
     assert_eq!(c.mapl[0][0][0], 1);
 }
@@ -402,5 +418,8 @@ fn world_groundh_matches_client_after_load_ground() {
     // the perlin terrain gives interior level-0 heights well away from 0;
     // the world must read the same heights the camera reads.
     assert_ne!(c.groundh[0][20][20], 0);
-    assert_eq!(c.world.groundh_at(0, 20, 20), c.groundh[0][20][20]);
+    assert_eq!(
+        c.world.as_deref().unwrap().groundh_at(0, 20, 20),
+        c.groundh[0][20][20]
+    );
 }

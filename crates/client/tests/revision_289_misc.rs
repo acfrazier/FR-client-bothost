@@ -253,11 +253,11 @@ fn r274_multiway_icon_uses_the_legacy_headicon() {
 #[test]
 fn terrain_height_bridge_and_bad_plane_are_staged() {
     let mut c = client();
-    c.groundh[1][4][5] = 100;
-    c.groundh[1][5][5] = 200;
-    c.groundh[1][4][6] = 300;
-    c.groundh[1][5][6] = 400;
-    c.mapl[1][4][5] = 2; // LINK_BELOW, J:method133
+    c.groundh_mut()[1][4][5] = 100;
+    c.groundh_mut()[1][5][5] = 200;
+    c.groundh_mut()[1][4][6] = 300;
+    c.groundh_mut()[1][5][6] = 400;
+    c.mapl_mut()[1][4][5] = 2; // LINK_BELOW, J:method133
     dispatch(&mut c, 73, &[4, 5, 0, 20, 1, 100]);
     assert_eq!(c.cam_y, 230); // tile-centre bilinear 250 minus20
     c.minusedlevel = 4;

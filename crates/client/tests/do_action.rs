@@ -36,9 +36,9 @@ fn walk_menu_arms_mouse_picking() {
     c.menu_param_c[0] = 84; // applet mouse y
     c.local_player = Some(ClientPlayer::at(5, 5));
     c.doAction(0);
-    assert!(c.world.click);
-    assert_eq!(c.world.click_x, 100);
-    assert_eq!(c.world.click_y, 80);
+    assert!(c.world.as_deref().unwrap().click);
+    assert_eq!(c.world.as_deref().unwrap().click_x, 100);
+    assert_eq!(c.world.as_deref().unwrap().click_y, 80);
     assert_eq!(c.out.pos, 0);
 }
 
@@ -244,8 +244,10 @@ fn do_action_op_loc_encodes_loc_id_not_shape() {
     let z = 12i32;
     let typecode = (2 << 29) | ((type_id & 0x7fff) << 14) | ((z & 0x7f) << 7) | (x & 0x7f);
     c.world
+        .as_deref_mut()
+        .unwrap()
         .add_scenery(0, x, z, 0, typecode, 0, 1, 1, 0, 0, 0, 0, 0);
-    assert!(c.world.type_code2(0, x, z, typecode) >= 0);
+    assert!(c.world.as_deref().unwrap().type_code2(0, x, z, typecode) >= 0);
     c.menu_action[0] = MiniMenuAction::OP_LOC1;
     c.menu_param_a[0] = typecode;
     c.menu_param_b[0] = x;

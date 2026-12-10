@@ -487,10 +487,13 @@ fn pre_submit_resource_failures_reach_terminal_once_and_roll_back() {
         "the real terrain must be rendered"
     );
     assert_eq!(
-        (pick_control.world.ground_x, pick_control.world.ground_z),
+        (
+            pick_control.world.as_deref().unwrap().ground_x,
+            pick_control.world.as_deref().unwrap().ground_z
+        ),
         (50, 51)
     );
-    assert!(!pick_control.world.click);
+    assert!(!pick_control.world.as_deref().unwrap().click);
 
     run_resource_failure(SceneTestPoint::AfterAdmission, false, false);
     run_resource_failure(SceneTestPoint::BeforeTerminal, true, false);
@@ -563,9 +566,11 @@ fn prepared_submit_failure_removes_sprites_and_restores_camera() {
         arm_ground_click(&mut client);
         client
             .world
+            .as_deref_mut()
+            .unwrap()
             .add_dynamic(0, 50 * 128 + 64, 0, 50 * 128 + 64, 0, 0, 60, false)
             .expect("fixture dynamic sprite must fit the build area");
-        assert_eq!(client.world.dynamic_count(), 1);
+        assert_eq!(client.world.as_deref().unwrap().dynamic_count(), 1);
 
         let context = Rc::new(RunContext {
             observation: Arc::clone(&worker_observation),
@@ -586,9 +591,9 @@ fn prepared_submit_failure_removes_sprites_and_restores_camera() {
                 client.cam_yaw,
             ],
             (
-                client.world.ground_x,
-                client.world.ground_z,
-                client.world.click,
+                client.world.as_deref().unwrap().ground_x,
+                client.world.as_deref().unwrap().ground_z,
+                client.world.as_deref().unwrap().click,
             ),
             client.pick_count,
             [
@@ -597,7 +602,7 @@ fn prepared_submit_failure_removes_sprites_and_restores_camera() {
                 client.pick_typecodes[2],
             ],
             renderer.pix3d.capture.is_none(),
-            client.world.dynamic_count(),
+            client.world.as_deref().unwrap().dynamic_count(),
             current_scene_submit_result(),
         );
         let _ = finished_tx.send(snapshot);
@@ -682,11 +687,11 @@ fn prepared_submit_failure_removes_sprites_and_restores_camera() {
 
 /// Use the same deterministic terrain click as `ground_input_composed`.
 fn arm_ground_click(client: &mut Client) {
-    client.world.click = true;
-    client.world.click_x = 256;
-    client.world.click_y = 134;
-    client.world.ground_x = -1;
-    client.world.ground_z = -1;
+    client.world.as_deref_mut().unwrap().click = true;
+    client.world.as_deref_mut().unwrap().click_x = 256;
+    client.world.as_deref_mut().unwrap().click_y = 134;
+    client.world.as_deref_mut().unwrap().ground_x = -1;
+    client.world.as_deref_mut().unwrap().ground_z = -1;
 }
 
 /// Materialize a renderable local player at the fixture's centre tile.
@@ -721,20 +726,22 @@ fn run_resource_failure(
     ] = camera_before;
     client.pick_count = 3;
     client.pick_typecodes[..3].copy_from_slice(&[701, 702, 703]);
-    client.world.ground_x = -1;
-    client.world.ground_z = -1;
-    client.world.click = true;
-    client.world.click_x = 256;
-    client.world.click_y = 134;
+    client.world.as_deref_mut().unwrap().ground_x = -1;
+    client.world.as_deref_mut().unwrap().ground_z = -1;
+    client.world.as_deref_mut().unwrap().click = true;
+    client.world.as_deref_mut().unwrap().click_x = 256;
+    client.world.as_deref_mut().unwrap().click_y = 134;
 
     if point == SceneTestPoint::BeforeTerminal {
         // Capture uses this real dynamic sprite arena and PreparedScene must
         // return it before overlay entry on the injected terminal failure.
         client
             .world
+            .as_deref_mut()
+            .unwrap()
             .add_dynamic(0, 50 * 128 + 64, 0, 50 * 128 + 64, 0, 0, 60, false)
             .expect("fixture dynamic sprite must fit the build area");
-        assert_eq!(client.world.dynamic_count(), 1);
+        assert_eq!(client.world.as_deref().unwrap().dynamic_count(), 1);
     }
 
     let observation = Arc::new(Observation::default());
@@ -767,9 +774,9 @@ fn run_resource_failure(
     );
     assert_eq!(
         (
-            client.world.ground_x,
-            client.world.ground_z,
-            client.world.click
+            client.world.as_deref().unwrap().ground_x,
+            client.world.as_deref().unwrap().ground_z,
+            client.world.as_deref().unwrap().click
         ),
         (-1, -1, true),
         "a failed scene must restore the armed ground click and prior pick"
@@ -777,7 +784,7 @@ fn run_resource_failure(
     assert_eq!(client.pick_count, 3);
     assert_eq!(&client.pick_typecodes[..3], &[701, 702, 703]);
     assert!(renderer.pix3d.capture.is_none());
-    assert_eq!(client.world.dynamic_count(), 0);
+    assert_eq!(client.world.as_deref().unwrap().dynamic_count(), 0);
     assert_eq!(current_scene_submit_result(), SceneSubmit::NotRun);
 }
 
@@ -947,11 +954,16 @@ fn prepare_cpu_scene_with_colour(client: &mut Client, colour: i32) {
     client.cam_y = 0;
     client.cam_pitch = 512;
     client.cam_yaw = 0;
-    client.world = client::core::World::new(vec![vec![vec![2000; 105]; 105]; 4], 104, 4, 104);
-    client.world.fill_base_level(0);
+    client.world = Some(Box::new(client::core::World::new(
+        vec![vec![vec![2000; 105]; 105]; 4],
+        104,
+        4,
+        104,
+    )));
+    client.world.as_deref_mut().unwrap().fill_base_level(0);
     for x in 49..=51 {
         for z in 49..=51 {
-            client.world.set_ground(
+            client.world.as_deref_mut().unwrap().set_ground(
                 0,
                 x,
                 z,
@@ -1190,9 +1202,15 @@ fn busy_click_and_trace_wait_for_a_real_scene() {
     client.shell.apply_mouse_down(1, 260, 138);
     client.shell.latch_click();
     client.game_loop();
-    assert!(client.world.click);
-    assert_eq!((client.world.click_x, client.world.click_y), (256, 134));
-    assert_eq!(client.world.ground_x, -1);
+    assert!(client.world.as_deref().unwrap().click);
+    assert_eq!(
+        (
+            client.world.as_deref().unwrap().click_x,
+            client.world.as_deref().unwrap().click_y
+        ),
+        (256, 134)
+    );
+    assert_eq!(client.world.as_deref().unwrap().ground_x, -1);
 
     let scene_cycle = renderer.scene_cycle;
     {
@@ -1202,8 +1220,8 @@ fn busy_click_and_trace_wait_for_a_real_scene() {
             let _ = renderer.game_draw(&mut client);
             assert_eq!(renderer.scene_progress(), SceneProgress::Retained);
             assert_eq!(renderer.scene_cycle, scene_cycle);
-            assert!(client.world.click);
-            assert_eq!(client.world.ground_x, -1);
+            assert!(client.world.as_deref().unwrap().click);
+            assert_eq!(client.world.as_deref().unwrap().ground_x, -1);
         }
     }
 

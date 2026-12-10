@@ -10,7 +10,10 @@
 //! passes its `Client.groundh`/`Client.mapl` references into the
 //! constructor); the per-build floor arrays live on this struct as in TS,
 //! and so do the `shadow`/`mapo` scratch grids (`finishBuild` reads them).
+use std::sync::Arc;
+
 use crate::config::Cache;
+use crate::core::region_cache::LocWord;
 use crate::core::world::LevelHeightmaps;
 use crate::core::World;
 use crate::dash3d::{BuildArea, CollisionMap, LocAngle, LocShape, MapFlag, TerrainOverlayShape};
@@ -37,6 +40,158 @@ pub(crate) fn random_float() -> f64 {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     ((nanos >> 20) % 1_000_000) as f64 / 1_000_000.0
+}
+
+/// The placement data `changeLocUnchecked` hands to a `World` setter: the
+/// loc's typecodes, its base height and the four corner heights in the
+/// order the setter takes them.
+#[derive(Clone, Copy, Debug)]
+pub struct Placement {
+    pub y: i32,
+    pub typecode: i32,
+    pub typecode2: i32,
+    pub h_sw: i32,
+    pub h_se: i32,
+    pub h_ne: i32,
+    pub h_nw: i32,
+}
+
+impl Placement {
+    pub fn word(&self) -> LocWord {
+        LocWord {
+            typecode: self.typecode,
+            info: self.typecode2 as u8,
+        }
+    }
+}
+
+/// Where `changeLocUnchecked` places a loc: the 3D [`World`], or a headless
+/// bot's loc overlay over its shared region base.
+pub trait LocPlacer {
+    /// `World::wall_type`, read for the offset wall-decoration width.
+    fn placed_wall_type(&self, level: i32, x: i32, z: i32) -> i32;
+    /// `World::set_wall`.
+    fn place_wall(&mut self, level: i32, x: i32, z: i32, angle1: i32, angle2: i32, p: &Placement);
+    /// `World::set_decor`.
+    #[allow(clippy::too_many_arguments)]
+    fn place_decor(
+        &mut self,
+        level: i32,
+        x: i32,
+        z: i32,
+        offset: (i32, i32),
+        angle: i32,
+        wshape: i32,
+        p: &Placement,
+    );
+    /// `World::set_ground_decor`.
+    fn place_ground_decor(&mut self, level: i32, x: i32, z: i32, p: &Placement);
+    /// `World::add_scenery`; false when the footprint is out of the area or
+    /// a tile already holds five sprites.
+    #[allow(clippy::too_many_arguments)]
+    fn place_scenery(
+        &mut self,
+        level: i32,
+        x: i32,
+        z: i32,
+        width: i32,
+        length: i32,
+        yaw: i32,
+        p: &Placement,
+    ) -> bool;
+}
+
+impl LocPlacer for World {
+    fn placed_wall_type(&self, level: i32, x: i32, z: i32) -> i32 {
+        self.wall_type(level, x, z)
+    }
+
+    fn place_wall(&mut self, level: i32, x: i32, z: i32, angle1: i32, angle2: i32, p: &Placement) {
+        self.set_wall(
+            level,
+            x,
+            z,
+            p.y,
+            angle1,
+            angle2,
+            p.typecode,
+            p.typecode2,
+            p.h_sw,
+            p.h_se,
+            p.h_ne,
+            p.h_nw,
+        );
+    }
+
+    fn place_decor(
+        &mut self,
+        level: i32,
+        x: i32,
+        z: i32,
+        offset: (i32, i32),
+        angle: i32,
+        wshape: i32,
+        p: &Placement,
+    ) {
+        self.set_decor(
+            level,
+            x,
+            z,
+            p.y,
+            offset.0,
+            offset.1,
+            p.typecode,
+            p.typecode2,
+            angle,
+            wshape,
+            p.h_sw,
+            p.h_se,
+            p.h_ne,
+            p.h_nw,
+        );
+    }
+
+    fn place_ground_decor(&mut self, level: i32, x: i32, z: i32, p: &Placement) {
+        self.set_ground_decor(
+            level,
+            x,
+            z,
+            p.y,
+            p.typecode,
+            p.typecode2,
+            p.h_sw,
+            p.h_se,
+            p.h_ne,
+            p.h_nw,
+        );
+    }
+
+    fn place_scenery(
+        &mut self,
+        level: i32,
+        x: i32,
+        z: i32,
+        width: i32,
+        length: i32,
+        yaw: i32,
+        p: &Placement,
+    ) -> bool {
+        self.add_scenery(
+            level,
+            x,
+            z,
+            p.y,
+            p.typecode,
+            p.typecode2,
+            width,
+            length,
+            yaw,
+            p.h_sw,
+            p.h_se,
+            p.h_ne,
+            p.h_nw,
+        )
+    }
 }
 
 pub struct ClientBuild {
@@ -381,7 +536,7 @@ impl ClientBuild {
         &mut self,
         cache: &Cache,
         world: &mut World,
-        collisions: &mut [CollisionMap; 4],
+        collisions: &mut [Arc<CollisionMap>; 4],
         groundh: &LevelHeightmaps,
         mapl: &[Vec<Vec<u8>>],
         src: &[u8],
@@ -415,7 +570,7 @@ impl ClientBuild {
                         level
                     };
                 let collision = if current_level >= 0 {
-                    Some(&mut collisions[current_level as usize])
+                    Some(Arc::make_mut(&mut collisions[current_level as usize]))
                 } else {
                     None
                 };
@@ -446,7 +601,7 @@ impl ClientBuild {
         &mut self,
         cache: &Cache,
         world: &mut World,
-        collisions: &mut [CollisionMap; 4],
+        collisions: &mut [Arc<CollisionMap>; 4],
         groundh: &LevelHeightmaps,
         mapl: &[Vec<Vec<u8>>],
         src: &[u8],
@@ -500,7 +655,7 @@ impl ClientBuild {
                     level as i32
                 };
             let collision = if collision_level >= 0 {
-                Some(&mut collisions[collision_level as usize])
+                Some(Arc::make_mut(&mut collisions[collision_level as usize]))
             } else {
                 None
             };
@@ -972,11 +1127,12 @@ impl ClientBuild {
     /// `addLoc`). Heights come from `true_level` while the world writes use
     /// `level`; the height variables follow the TS names (`heightNW` is
     /// `[x+1][z+1]`, `heightNE` is `[x][z+1]`, the reverse of `addLoc`).
-    /// `loop_cycle` stands in for the TS `Client.loopCycle`.
+    /// `loop_cycle` stands in for the TS `Client.loopCycle`. `world` is the
+    /// 3D `World` or a bot's headless loc overlay ([`LocPlacer`]).
     #[allow(clippy::too_many_arguments)]
-    pub fn change_loc_unchecked(
+    pub fn change_loc_unchecked<W: LocPlacer + ?Sized>(
         cache: &Cache,
-        world: &mut World,
+        world: &mut W,
         mut cmap: Option<&mut CollisionMap>,
         groundh: &LevelHeightmaps,
         level: i32,
@@ -1006,12 +1162,19 @@ impl ClientBuild {
         }
 
         let typecode2 = ((angle << 6) + shape).wrapping_shl(24) >> 24;
+        let placement = Placement {
+            y,
+            typecode,
+            typecode2,
+            h_sw: height_sw,
+            h_se: height_se,
+            h_ne: height_ne,
+            h_nw: height_nw,
+        };
 
         if shape == LocShape::GROUND_DECOR {
             if morph || loc.get_model_available(LocShape::GROUND_DECOR, angle) {
-                world.set_ground_decor(
-                    level, x, z, y, typecode, typecode2, height_sw, height_se, height_ne, height_nw,
-                );
+                world.place_ground_decor(level, x, z, &placement);
             }
 
             if loc.blockwalk && loc.active {
@@ -1033,10 +1196,7 @@ impl ClientBuild {
             };
 
             if morph || loc.get_model_available(10, angle) {
-                world.add_scenery(
-                    level, x, z, y, typecode, typecode2, width, height, yaw, height_sw, height_se,
-                    height_ne, height_nw,
-                );
+                world.place_scenery(level, x, z, width, height, yaw, &placement);
             }
 
             if loc.blockwalk {
@@ -1046,10 +1206,7 @@ impl ClientBuild {
             }
         } else if shape >= LocShape::ROOF_STRAIGHT {
             if morph || loc.get_model_available(shape, angle) {
-                world.add_scenery(
-                    level, x, z, y, typecode, typecode2, 1, 1, 0, height_sw, height_se, height_ne,
-                    height_nw,
-                );
+                world.place_scenery(level, x, z, 1, 1, 0, &placement);
             }
 
             if loc.blockwalk {
@@ -1059,20 +1216,7 @@ impl ClientBuild {
             }
         } else if shape == LocShape::WALL_STRAIGHT {
             if morph || loc.get_model_available(LocShape::WALL_STRAIGHT, angle) {
-                world.set_wall(
-                    level,
-                    x,
-                    z,
-                    y,
-                    WSHAPE0[angle as usize],
-                    0,
-                    typecode,
-                    typecode2,
-                    height_sw,
-                    height_se,
-                    height_ne,
-                    height_nw,
-                );
+                world.place_wall(level, x, z, WSHAPE0[angle as usize], 0, &placement);
             }
 
             if loc.blockwalk {
@@ -1082,20 +1226,7 @@ impl ClientBuild {
             }
         } else if shape == LocShape::WALL_DIAGONAL_CORNER {
             if morph || loc.get_model_available(LocShape::WALL_DIAGONAL_CORNER, angle) {
-                world.set_wall(
-                    level,
-                    x,
-                    z,
-                    y,
-                    WSHAPE1[angle as usize],
-                    0,
-                    typecode,
-                    typecode2,
-                    height_sw,
-                    height_se,
-                    height_ne,
-                    height_nw,
-                );
+                world.place_wall(level, x, z, WSHAPE1[angle as usize], 0, &placement);
             }
 
             if loc.blockwalk {
@@ -1109,19 +1240,13 @@ impl ClientBuild {
             // `setWall` no-ops only when both models are missing.
             if morph || loc.get_model_available(2, angle + 4) || loc.get_model_available(2, offset)
             {
-                world.set_wall(
+                world.place_wall(
                     level,
                     x,
                     z,
-                    y,
                     WSHAPE0[angle as usize],
                     WSHAPE0[offset as usize],
-                    typecode,
-                    typecode2,
-                    height_sw,
-                    height_se,
-                    height_ne,
-                    height_nw,
+                    &placement,
                 );
             }
 
@@ -1132,20 +1257,7 @@ impl ClientBuild {
             }
         } else if shape == LocShape::WALL_SQUARE_CORNER {
             if morph || loc.get_model_available(LocShape::WALL_SQUARE_CORNER, angle) {
-                world.set_wall(
-                    level,
-                    x,
-                    z,
-                    y,
-                    WSHAPE1[angle as usize],
-                    0,
-                    typecode,
-                    typecode2,
-                    height_sw,
-                    height_se,
-                    height_ne,
-                    height_nw,
-                );
+                world.place_wall(level, x, z, WSHAPE1[angle as usize], 0, &placement);
             }
 
             if loc.blockwalk {
@@ -1155,10 +1267,7 @@ impl ClientBuild {
             }
         } else if shape == LocShape::WALL_DIAGONAL {
             if morph || loc.get_model_available(LocShape::WALL_DIAGONAL, angle) {
-                world.add_scenery(
-                    level, x, z, y, typecode, typecode2, 1, 1, 0, height_sw, height_se, height_ne,
-                    height_nw,
-                );
+                world.place_scenery(level, x, z, 1, 1, 0, &placement);
             }
 
             if loc.blockwalk {
@@ -1183,32 +1292,32 @@ impl ClientBuild {
                     std::mem::swap(&mut height_se, &mut height_ne);
                 }
             }
+            let placement = Placement {
+                h_sw: height_sw,
+                h_se: height_se,
+                h_ne: height_ne,
+                h_nw: height_nw,
+                ..placement
+            };
 
             // `setDecor` no-ops on a missing model; only the visual
             // placement is gated.
             let decor_available = morph || loc.get_model_available(4, 0);
             if shape == LocShape::WALLDECOR_STRAIGHT_NOOFFSET {
                 if decor_available {
-                    world.set_decor(
+                    world.place_decor(
                         level,
                         x,
                         z,
-                        y,
-                        0,
-                        0,
-                        typecode,
-                        typecode2,
+                        (0, 0),
                         angle * 512,
                         WSHAPE0[angle as usize],
-                        height_sw,
-                        height_se,
-                        height_ne,
-                        height_nw,
+                        &placement,
                     );
                 }
             } else if shape == LocShape::WALLDECOR_STRAIGHT_OFFSET {
                 let mut wallwidth = 16;
-                let wall_typecode = world.wall_type(level, x, z);
+                let wall_typecode = world.placed_wall_type(level, x, z);
                 if wall_typecode > 0 {
                     wallwidth = cache
                         .loc(((wall_typecode >> 14) & 0x7fff) as usize)
@@ -1216,38 +1325,25 @@ impl ClientBuild {
                 }
 
                 if decor_available {
-                    world.set_decor(
+                    world.place_decor(
                         level,
                         x,
                         z,
-                        y,
-                        DECORXOF[angle as usize] * wallwidth,
-                        DECORZOF[angle as usize] * wallwidth,
-                        typecode,
-                        typecode2,
+                        (
+                            DECORXOF[angle as usize] * wallwidth,
+                            DECORZOF[angle as usize] * wallwidth,
+                        ),
                         angle * 512,
                         WSHAPE0[angle as usize],
-                        height_sw,
-                        height_se,
-                        height_ne,
-                        height_nw,
+                        &placement,
                     );
                 }
             } else if shape == LocShape::WALLDECOR_DIAGONAL_OFFSET && decor_available {
-                world.set_decor(
-                    level, x, z, y, 0, 0, typecode, typecode2, angle, 256, height_sw, height_se,
-                    height_ne, height_nw,
-                );
+                world.place_decor(level, x, z, (0, 0), angle, 256, &placement);
             } else if shape == LocShape::WALLDECOR_DIAGONAL_NOOFFSET && decor_available {
-                world.set_decor(
-                    level, x, z, y, 0, 0, typecode, typecode2, angle, 512, height_sw, height_se,
-                    height_ne, height_nw,
-                );
+                world.place_decor(level, x, z, (0, 0), angle, 512, &placement);
             } else if shape == LocShape::WALLDECOR_DIAGONAL_BOTH && decor_available {
-                world.set_decor(
-                    level, x, z, y, 0, 0, typecode, typecode2, angle, 768, height_sw, height_se,
-                    height_ne, height_nw,
-                );
+                world.place_decor(level, x, z, (0, 0), angle, 768, &placement);
             }
         }
     }
@@ -1267,7 +1363,7 @@ impl ClientBuild {
         cache: &Cache,
         texture_averages: &[i32; 50],
         world: &mut World,
-        collisions: &mut [CollisionMap; 4],
+        collisions: &mut [Arc<CollisionMap>; 4],
         groundh: &LevelHeightmaps,
         mapl: &[Vec<Vec<u8>>],
     ) {
@@ -1282,7 +1378,7 @@ impl ClientBuild {
                             true_level -= 1;
                         }
                         if true_level >= 0 {
-                            collisions[true_level as usize].block_ground(x, z);
+                            Arc::make_mut(&mut collisions[true_level as usize]).block_ground(x, z);
                         }
                     }
                 }

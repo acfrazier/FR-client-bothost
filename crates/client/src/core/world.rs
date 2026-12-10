@@ -150,7 +150,12 @@ impl World {
     }
 
     pub fn reset_map(&mut self) {
-        self.build_generation = self.build_generation.wrapping_add(1);
+        // Process-unique, so a renderer that outlives this world never
+        // mistakes a rebuilt world for the scene its caches hold.
+        static NEXT_BUILD_GENERATION: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        self.build_generation =
+            NEXT_BUILD_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.bump_static_loc_generation();
 
         for level in 0..self.max_tile_level {

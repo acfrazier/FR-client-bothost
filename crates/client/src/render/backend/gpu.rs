@@ -409,8 +409,21 @@ impl<'a> PreparedScene<'a> {
                 core.cam_pitch,
                 core.cam_yaw,
             ],
-            ground: [core.world.ground_x, core.world.ground_z],
-            click: core.world.click,
+            ground: [
+                core.world
+                    .as_deref()
+                    .expect(crate::render::RENDER_WORLD)
+                    .ground_x,
+                core.world
+                    .as_deref()
+                    .expect(crate::render::RENDER_WORLD)
+                    .ground_z,
+            ],
+            click: core
+                .world
+                .as_deref()
+                .expect(crate::render::RENDER_WORLD)
+                .click,
         };
         Self {
             core,
@@ -427,7 +440,12 @@ impl<'a> PreparedScene<'a> {
 
 impl Drop for PreparedScene<'_> {
     fn drop(&mut self) {
-        self.renderer.world.remove_sprites(&mut self.core.world);
+        self.renderer.world.remove_sprites(
+            self.core
+                .world
+                .as_deref_mut()
+                .expect(crate::render::RENDER_WORLD),
+        );
         if !self.submitted {
             let [x, y, z, pitch, yaw] = self.rollback.camera;
             self.core.cam_x = x;
@@ -435,8 +453,10 @@ impl Drop for PreparedScene<'_> {
             self.core.cam_z = z;
             self.core.cam_pitch = pitch;
             self.core.cam_yaw = yaw;
-            [self.core.world.ground_x, self.core.world.ground_z] = self.rollback.ground;
-            self.core.world.click = self.rollback.click;
+            if let Some(world) = self.core.world.as_deref_mut() {
+                [world.ground_x, world.ground_z] = self.rollback.ground;
+                world.click = self.rollback.click;
+            }
             // capture_scene normally returns this storage before the terminal
             // callback. Unwind must not leave capture bound for a later paint.
             self.renderer.pix3d.capture = None;
@@ -1145,7 +1165,9 @@ impl NavProjectionKey {
             base_x: core.map_build_base_x,
             base_z: core.map_build_base_z,
             level: core.minusedlevel,
-            loc_generation: core.world.static_loc_generation(),
+            loc_generation: core
+                .loc_generation()
+                .wrapping_add(core.region_build_generation() << 32),
             paint_generation: core.nav_debug_paint_generation(),
         }
     }
@@ -2416,7 +2438,9 @@ impl RenderBackend for GpuBackend {
                     let cache = &core.cache;
                     let loop_cycle = core.loop_cycle;
                     r.world.capture_scene_with_varps(
-                        &mut core.world,
+                        core.world
+                            .as_deref_mut()
+                            .expect(crate::render::RENDER_WORLD),
                         &mut r.pix3d,
                         cache,
                         loop_cycle,

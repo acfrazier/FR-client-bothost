@@ -79,10 +79,10 @@ fn hint_location(c: &mut Client, option: usize) -> Value {
         })
         .flat_map(|(x, z)| {
             [
-                c.world.wall_type(c.minusedlevel, x, z),
-                c.world.decor_type(c.minusedlevel, x, z),
-                c.world.scene_type(c.minusedlevel, x, z),
-                c.world.gd_type(c.minusedlevel, x, z),
+                c.world.as_deref().unwrap().wall_type(c.minusedlevel, x, z),
+                c.world.as_deref().unwrap().decor_type(c.minusedlevel, x, z),
+                c.world.as_deref().unwrap().scene_type(c.minusedlevel, x, z),
+                c.world.as_deref().unwrap().gd_type(c.minusedlevel, x, z),
             ]
         })
         .filter(|code| {

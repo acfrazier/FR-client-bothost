@@ -2438,7 +2438,18 @@ fn core_world_has_typecodes_without_renderer() {
     c.ingame = true;
     let client_wall_tc = 0x4000_0000 + 300;
     c.world
+        .as_deref_mut()
+        .unwrap()
         .set_wall(0, 1, 1, 0, 8, 0, client_wall_tc, 0, 0, 0, 0, 0);
-    assert_eq!(c.world.wall_type(0, 1, 1), client_wall_tc);
-    assert!(c.world.type_code2(0, 1, 1, client_wall_tc) >= 0);
+    assert_eq!(
+        c.world.as_deref().unwrap().wall_type(0, 1, 1),
+        client_wall_tc
+    );
+    assert!(
+        c.world
+            .as_deref()
+            .unwrap()
+            .type_code2(0, 1, 1, client_wall_tc)
+            >= 0
+    );
 }

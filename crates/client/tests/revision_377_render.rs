@@ -708,7 +708,7 @@ fn model_free_morph_roots_survive_map_and_zone_placement() {
     let groundh = vec![vec![vec![0; 5]; 5]; 4];
     let mapl = vec![vec![vec![0; 5]; 5]; 4];
     let mut world = World::new(vec![vec![vec![0; 5]; 5]; 4], 4, 4, 4);
-    let mut collisions = std::array::from_fn(|_| CollisionMap::new());
+    let mut collisions = std::array::from_fn(|_| std::sync::Arc::new(CollisionMap::new()));
     let mut build = ClientBuild::new();
     build.low_mem = false;
     for revision_377 in [false, true] {
@@ -856,6 +856,8 @@ fn received_varp_changes_location_menu_but_keeps_java_scene_identity() {
     c.cache = Arc::new(morph_cache());
     let typecode = 0x4000_0000 | 1 << 7 | 1;
     c.world
+        .as_deref_mut()
+        .unwrap()
         .set_ground_decor(0, 1, 1, 0, typecode, 0, 0, 0, 0, 0);
     c.pick_count = 1;
     c.pick_typecodes[0] = typecode;

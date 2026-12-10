@@ -283,7 +283,7 @@ fn game_draw_renders_scene_without_manual_pix3d_init() {
     c.set_draw(true);
     c.ingame = true;
     c.scene_state = 2;
-    c.world = flat_world();
+    c.world = Some(Box::new(flat_world()));
     // Camera as tests/world.rs: tile (1,1), pitch 512 horizontal at the
     // height-2000 ground.
     c.cam_x = 192;
@@ -380,18 +380,18 @@ fn get_av_h_link_below_reads_level_above() {
     // tile (2,2): level 0 at 100, level 1 at 800 (player sits at (320, 320)).
     for x in 2..4 {
         for z in 2..4 {
-            c.groundh[0][x][z] = 100;
-            c.groundh[1][x][z] = 800;
+            c.groundh_mut()[0][x][z] = 100;
+            c.groundh_mut()[1][x][z] = 800;
         }
     }
-    c.mapl[1][2][2] = MapFlag::LINK_BELOW as u8;
+    c.mapl_mut()[1][2][2] = MapFlag::LINK_BELOW as u8;
 
     c.game_loop();
     Renderer::follow_camera(&mut c); // eases the orbit camera to the player
     r.game_draw(&mut c); // gameDrawMain's camFollow targets getAvH(player) - 50
     let lifted_y = c.cam_y;
 
-    c.mapl[1][2][2] = 0;
+    c.mapl_mut()[1][2][2] = 0;
     r.game_draw(&mut c);
     assert_eq!(
         c.cam_y,
@@ -421,9 +421,9 @@ fn follow_camera_pitch_clamp_lifts_link_below_neighbors() {
     c.local_player = Some(player);
     for x in 6..15 {
         for z in 6..15 {
-            c.groundh[0][x][z] = 0;
-            c.groundh[1][x][z] = 800;
-            c.mapl[1][x][z] = MapFlag::LINK_BELOW as u8;
+            c.groundh_mut()[0][x][z] = 0;
+            c.groundh_mut()[1][x][z] = 800;
+            c.mapl_mut()[1][x][z] = MapFlag::LINK_BELOW as u8;
         }
     }
     c.game_loop();
@@ -453,7 +453,7 @@ fn pix3d_low_mem_follows_config() {
     );
     low.ingame = true;
     low.scene_state = 2;
-    low.world = flat_world();
+    low.world = Some(Box::new(flat_world()));
     low.cam_x = 192;
     low.cam_y = 0;
     low.cam_z = 192;
@@ -507,11 +507,11 @@ fn production_init_wires_textures_and_pool() {
 fn minimap_build_buffer_writes_pixels() {
     let mut r = Renderer::new(false);
     let mut c = empty_cache_client(false);
-    c.world.fill_base_level(0);
+    c.world.as_deref_mut().unwrap().fill_base_level(0);
     // `Client::new` starts unheaded (`overlay_mesh == draw == false`).
     // This fixture is a headed `set_ground`.
-    c.world.overlay_mesh = true;
-    c.world.set_ground(
+    c.world.as_deref_mut().unwrap().overlay_mesh = true;
+    c.world.as_deref_mut().unwrap().set_ground(
         0,
         1,
         1,
@@ -533,7 +533,7 @@ fn minimap_build_buffer_writes_pixels() {
         0x00aabb,
         0,
     );
-    c.mapl = vec![vec![vec![0u8; 104]; 104]; 4];
+    c.mapl = std::sync::Arc::new(vec![vec![vec![0u8; 104]; 104]; 4]);
     r.minimap_build_buffer(&mut c, 0);
     let mm = r.minimap.as_ref().unwrap();
     assert!(
@@ -551,9 +551,9 @@ fn minimap_build_buffer_writes_pixels() {
 fn first_headed_paint_builds_minimap_from_unheaded_stamps() {
     let mut r = Renderer::new(false);
     let mut c = empty_cache_client(false);
-    c.world.overlay_mesh = false;
-    c.world.fill_base_level(0);
-    c.world.set_ground(
+    c.world.as_deref_mut().unwrap().overlay_mesh = false;
+    c.world.as_deref_mut().unwrap().fill_base_level(0);
+    c.world.as_deref_mut().unwrap().set_ground(
         0,
         1,
         1,
@@ -575,12 +575,18 @@ fn first_headed_paint_builds_minimap_from_unheaded_stamps() {
         0x00aabb,
         0,
     );
-    c.world.overlay_pending = true;
+    c.world.as_deref_mut().unwrap().overlay_pending = true;
     assert!(
-        c.world.square(0, 1, 1).unwrap().quick_ground.is_none(),
+        c.world
+            .as_deref()
+            .unwrap()
+            .square(0, 1, 1)
+            .unwrap()
+            .quick_ground
+            .is_none(),
         "unheaded set_ground must not write the minimap mesh"
     );
-    c.mapl = vec![vec![vec![0u8; 104]; 104]; 4];
+    c.mapl = std::sync::Arc::new(vec![vec![vec![0u8; 104]; 104]; 4]);
     c.ingame = true;
     c.draw = true;
     c.scene_state = 2;
@@ -634,7 +640,7 @@ fn roof_check_returns_minusedlevel_when_player_tile_has_remove_roof() {
     c.cam_x = 128; // camera tile (1,1)
     c.cam_z = 128;
     c.minusedlevel = 0;
-    c.mapl[0][3][3] = MapFlag::REMOVE_ROOF as u8; // player tile
+    c.mapl_mut()[0][3][3] = MapFlag::REMOVE_ROOF as u8; // player tile
     assert_eq!(r.roof_check(&c), 0);
 }
 
@@ -652,7 +658,7 @@ fn roof_check_ray_hits_remove_roof_between_cam_and_player() {
     c.cam_x = 256; // camera tile (2,2)
     c.cam_z = 256;
     c.minusedlevel = 0;
-    c.mapl[0][4][2] = MapFlag::REMOVE_ROOF as u8; // on the ray, off the ends
+    c.mapl_mut()[0][4][2] = MapFlag::REMOVE_ROOF as u8; // on the ray, off the ends
     assert_eq!(r.roof_check(&c), 0);
 }
 
@@ -666,7 +672,7 @@ fn roof_check2_under_roof_and_low_cam_is_minusedlevel() {
     c.cam_z = 384;
     c.cam_y = 0;
     c.minusedlevel = 0;
-    c.mapl[0][3][3] = MapFlag::REMOVE_ROOF as u8;
+    c.mapl_mut()[0][3][3] = MapFlag::REMOVE_ROOF as u8;
     assert_eq!(r.roof_check2(&c), 0);
 }
 
@@ -680,6 +686,6 @@ fn roof_check2_high_cam_is_3() {
     c.cam_z = 384;
     c.cam_y = -900; // 900 above the ground height 0
     c.minusedlevel = 0;
-    c.mapl[0][3][3] = MapFlag::REMOVE_ROOF as u8;
+    c.mapl_mut()[0][3][3] = MapFlag::REMOVE_ROOF as u8;
     assert_eq!(r.roof_check2(&c), 3);
 }

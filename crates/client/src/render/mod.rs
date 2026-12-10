@@ -21,3 +21,7 @@ pub use draw::{npc_overlay_box, project_area_game};
 pub use media::Media;
 pub use renderer::Renderer;
 pub use world::RenderWorld;
+
+/// Every render entry point calls `Client::ensure_render_world` first, so
+/// the 3D world is resident while a frame reads it.
+pub(crate) const RENDER_WORLD: &str = "render entry points hydrate the client world";

@@ -275,7 +275,7 @@ fn legacy_movement_reports_completion_before_return_without_changing_ciphertext(
             },
             client::client::ClientRevision::R289,
         );
-        for row in &mut client.collision[0].flags {
+        for row in &mut client.collision_mut(0).flags {
             row.fill(0);
         }
         client.out.random = Some(Isaac::new(&[17, 29, 41, 53]));

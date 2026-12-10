@@ -101,11 +101,11 @@ fn java_opcodes_immediate_threshold_bridge_height_and_reset() {
     );
     // Java getHeightmapY: the link-below bit selects the next plane, and
     // interpolation at the tile centre averages its four corners to 1500.
-    c.mapl[1][4][5] = 2;
-    c.groundh[1][4][5] = 1200;
-    c.groundh[1][5][5] = 1400;
-    c.groundh[1][4][6] = 1600;
-    c.groundh[1][5][6] = 1800;
+    c.mapl_mut()[1][4][5] = 2;
+    c.groundh_mut()[1][4][5] = 1200;
+    c.groundh_mut()[1][5][5] = 1400;
+    c.groundh_mut()[1][4][6] = 1600;
+    c.groundh_mut()[1][5][6] = 1800;
     send(&mut c, 3, &[4, 5, 0, 200, 10, 99]);
     assert!(c.cinema_cam);
     assert_eq!(&eye(&c)[..3], &[0, 0, 0]);
@@ -223,11 +223,12 @@ fn java_all_five_shake_axes_are_frame_local_and_seeded() {
 #[test]
 fn camera_dispatch_interpolation_and_shake_allocate_nothing() {
     // Camera state remains allocation-free. On macOS/arm64 the inline Client
-    // grows from 28,968 to 29,016 bytes: 48 bytes for nav_debug_charge and
-    // nav_debug_limit. The cap retains 64 bytes of headroom on that platform.
+    // is 28,520 bytes now that the 3D world sits behind `Option<Box<World>>`
+    // and the collision planes, heights and flags are shared `Arc`s. The cap
+    // is the 28,904-byte residency budget (28,840 + 64 bytes of headroom).
     // The 676-entry instance grid remains boxed until its packet is decoded.
     #[cfg(target_pointer_width = "64")]
-    assert!(std::mem::size_of::<Client>() <= 29_080);
+    assert!(std::mem::size_of::<Client>() <= 28_904);
     let mut c = client();
     let mut renderer = Renderer::new(false);
     let mut moveto = Packet::new(vec![4, 5, 0, 200, 10, 50]);

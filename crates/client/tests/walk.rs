@@ -35,10 +35,10 @@ fn walk_here_uses_picking_not_tiles_as_params() {
     c.menu_param_b[1] = 100; // mouse x
     c.menu_param_c[1] = 80; // mouse y
     c.doAction(1);
-    assert!(c.world.click);
-    assert_eq!(c.world.click_x, 96); // 100-4
-    assert_eq!(c.world.click_y, 76); // 80-4
-                                     // no inline walk packet: the pick is armed for the next render
+    assert!(c.world.as_deref().unwrap().click);
+    assert_eq!(c.world.as_deref().unwrap().click_x, 96); // 100-4
+    assert_eq!(c.world.as_deref().unwrap().click_y, 76); // 80-4
+                                                         // no inline walk packet: the pick is armed for the next render
     assert_eq!(c.out.pos, 0);
 }
 
@@ -97,7 +97,7 @@ fn off_row_minimap_click_dismisses_world_menu_and_moves() {
     c.mouse_loop();
     assert!(!c.is_menu_open);
     assert!(
-        !c.world.click,
+        !c.world.as_deref().unwrap().click,
         "off-row click must not select a world action"
     );
     c.minimap_loop();
@@ -138,9 +138,9 @@ fn mouse_loop_viewport_click_arms_picking() {
     assert_eq!(c.menu_action[1], MiniMenuAction::WALK);
     assert_eq!(c.menu_param_b[1], 100);
     assert_eq!(c.menu_param_c[1], 80);
-    assert!(c.world.click);
-    assert_eq!(c.world.click_x, 96);
-    assert_eq!(c.world.click_y, 76);
+    assert!(c.world.as_deref().unwrap().click);
+    assert_eq!(c.world.as_deref().unwrap().click_x, 96);
+    assert_eq!(c.world.as_deref().unwrap().click_y, 76);
 }
 
 /// A left click on the chrome (e.g. the side panel) must not walk.
@@ -153,7 +153,7 @@ fn mouse_loop_chrome_click_does_not_walk() {
     c.shell.latch_click();
     c.build_minimenu();
     c.mouse_loop();
-    assert!(!c.world.click);
+    assert!(!c.world.as_deref().unwrap().click);
     assert_eq!(c.out.pos, 0);
 }
 
@@ -165,10 +165,10 @@ fn game_loop_consumes_ground_pick_into_move_gameclick() {
     c.ingame = true;
     c.local_player = Some(ClientPlayer::at(5, 5));
     c.out.random = Some(Isaac::new(&[1, 2, 3, 4]));
-    c.world.ground_x = 10;
-    c.world.ground_z = 10;
+    c.world.as_deref_mut().unwrap().ground_x = 10;
+    c.world.as_deref_mut().unwrap().ground_z = 10;
     c.game_loop();
-    assert_eq!(c.world.ground_x, -1);
+    assert_eq!(c.world.as_deref().unwrap().ground_x, -1);
     // MOVE_GAMECLICK id 207: (207 + -621246914) & 0xff = 13
     let enc = (ClientProt::MOVE_GAMECLICK.id.wrapping_add(-621246914)) as u8;
     // size 5 (2*1+3), ctrl 0, single absolute tile (10,10), no steps

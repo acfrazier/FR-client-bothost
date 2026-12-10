@@ -1755,7 +1755,7 @@ fn mouse_loop_skips_walk_when_main_modal_open() {
     let pos = c.out.pos;
     c.mouse_loop();
     assert_eq!(c.out.pos, pos);
-    assert!(!c.world.click);
+    assert!(!c.world.as_deref().unwrap().click);
 }
 
 #[test]

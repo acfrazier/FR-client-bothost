@@ -1296,9 +1296,18 @@ mod tests {
 
     fn install_ground_decor(client: &mut Client, location_id: i32, x: i32, z: i32) -> i32 {
         let typecode = location_id << 14;
-        client
-            .world
-            .set_ground_decor(0, x, z, 0, typecode, LocShape::GROUND_DECOR, 0, 0, 0, 0);
+        client.world.as_deref_mut().unwrap().set_ground_decor(
+            0,
+            x,
+            z,
+            0,
+            typecode,
+            LocShape::GROUND_DECOR,
+            0,
+            0,
+            0,
+            0,
+        );
         typecode
     }
 

@@ -707,6 +707,7 @@ impl Renderer {
         kind: FrameKind,
         recovery_fault: Option<RenderLimit>,
     ) -> FrameOutput {
+        client.ensure_render_world();
         self.last_frame_fault = recovery_fault
             .or_else(|| client.nav_debug_render_limit())
             .map(RenderFault::Budget);
@@ -742,7 +743,11 @@ impl Renderer {
                         client.cam_pitch,
                         client.cam_yaw,
                     ],
-                    click: client.world.click,
+                    click: client
+                        .world
+                        .as_deref()
+                        .expect(crate::render::RENDER_WORLD)
+                        .click,
                 })
         } else {
             None
@@ -763,7 +768,14 @@ impl Renderer {
                         ("camera_z", client.cam_z as i64),
                         ("pitch", client.cam_pitch as i64),
                         ("yaw", client.cam_yaw as i64),
-                        ("click", client.world.click as i64),
+                        (
+                            "click",
+                            client
+                                .world
+                                .as_deref()
+                                .expect(crate::render::RENDER_WORLD)
+                                .click as i64,
+                        ),
                     ],
                 );
             }
@@ -795,13 +807,40 @@ impl Renderer {
                         t.event(
                             "post_render",
                             &[
-                                ("x", client.world.ground_x as i64),
-                                ("z", client.world.ground_z as i64),
-                                ("click", client.world.click as i64),
+                                (
+                                    "x",
+                                    client
+                                        .world
+                                        .as_deref()
+                                        .expect(crate::render::RENDER_WORLD)
+                                        .ground_x as i64,
+                                ),
+                                (
+                                    "z",
+                                    client
+                                        .world
+                                        .as_deref()
+                                        .expect(crate::render::RENDER_WORLD)
+                                        .ground_z as i64,
+                                ),
+                                (
+                                    "click",
+                                    client
+                                        .world
+                                        .as_deref()
+                                        .expect(crate::render::RENDER_WORLD)
+                                        .click as i64,
+                                ),
                                 ("scene", client.scene_state as i64),
                             ],
                         );
-                        if client.world.ground_x == -1 {
+                        if client
+                            .world
+                            .as_deref()
+                            .expect(crate::render::RENDER_WORLD)
+                            .ground_x
+                            == -1
+                        {
                             t.complete("no_pick_first_render");
                         }
                     }
@@ -817,13 +856,40 @@ impl Renderer {
             t.event(
                 "post_render",
                 &[
-                    ("x", client.world.ground_x as i64),
-                    ("z", client.world.ground_z as i64),
-                    ("click", client.world.click as i64),
+                    (
+                        "x",
+                        client
+                            .world
+                            .as_deref()
+                            .expect(crate::render::RENDER_WORLD)
+                            .ground_x as i64,
+                    ),
+                    (
+                        "z",
+                        client
+                            .world
+                            .as_deref()
+                            .expect(crate::render::RENDER_WORLD)
+                            .ground_z as i64,
+                    ),
+                    (
+                        "click",
+                        client
+                            .world
+                            .as_deref()
+                            .expect(crate::render::RENDER_WORLD)
+                            .click as i64,
+                    ),
                     ("scene", client.scene_state as i64),
                 ],
             );
-            if client.world.ground_x == -1 {
+            if client
+                .world
+                .as_deref()
+                .expect(crate::render::RENDER_WORLD)
+                .ground_x
+                == -1
+            {
                 t.complete("no_pick_first_render");
             }
         }

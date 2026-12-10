@@ -203,7 +203,7 @@ fn load_locations_empty_is_noop() {
     // gsmart 0 ends the loc-id loop immediately
     build.load_locations(
         &c.cache,
-        &mut c.world,
+        c.world.as_deref_mut().unwrap(),
         &mut c.collision,
         &c.groundh,
         &c.mapl,
@@ -216,7 +216,7 @@ fn load_locations_empty_is_noop() {
         for x in 0..BuildArea::SIZE {
             for z in 0..BuildArea::SIZE {
                 assert!(
-                    c.world.get_wall(level, x, z).is_none(),
+                    c.world.as_deref().unwrap().get_wall(level, x, z).is_none(),
                     "wall at {level},{x},{z}"
                 );
             }
@@ -241,7 +241,7 @@ fn load_locations_ground_decor_blocks_when_active() {
     let src = [0x01, 0x80, 0x83, 0x58, 0x00, 0x00];
     build.load_locations(
         &c.cache,
-        &mut c.world,
+        c.world.as_deref_mut().unwrap(),
         &mut c.collision,
         &c.groundh,
         &c.mapl,
@@ -254,8 +254,8 @@ fn load_locations_ground_decor_blocks_when_active() {
     // (TS 803-805)
     assert_ne!(c.collision[0].flags[2][2] & CollisionFlag::WR_GRND, 0);
     // no scenery was placed (model None; low-mem active gate passed)
-    assert!(c.world.get_wall(0, 2, 2).is_none());
-    assert!(c.world.get_gd(0, 2, 2).is_none());
+    assert!(c.world.as_deref().unwrap().get_wall(0, 2, 2).is_none());
+    assert!(c.world.as_deref().unwrap().get_gd(0, 2, 2).is_none());
 }
 
 #[test]
@@ -268,12 +268,12 @@ fn load_locations_low_mem_skips_force_high_detail() {
         blockwalk: true,
         ..LocType::default()
     });
-    c.mapl[0][2][2] = MapFlag::FORCE_HIGH_DETAIL as u8;
+    c.mapl_mut()[0][2][2] = MapFlag::FORCE_HIGH_DETAIL as u8;
     let mut build = ClientBuild::new();
     let src = [0x01, 0x80, 0x83, 0x58, 0x00, 0x00];
     build.load_locations(
         &c.cache,
-        &mut c.world,
+        c.world.as_deref_mut().unwrap(),
         &mut c.collision,
         &c.groundh,
         &c.mapl,
@@ -302,7 +302,7 @@ fn load_locations_low_mem_skips_wrong_vis_below() {
     let src = [0x01, 0x80, 0x83, 0x58, 0x00, 0x00];
     build.load_locations(
         &c.cache,
-        &mut c.world,
+        c.world.as_deref_mut().unwrap(),
         &mut c.collision,
         &c.groundh,
         &c.mapl,
@@ -329,7 +329,7 @@ fn load_locations_wall_blocks_collision_without_model() {
     let src = [0x01, 0x80, 0x83, 0x00, 0x00, 0x00];
     build.load_locations(
         &c.cache,
-        &mut c.world,
+        c.world.as_deref_mut().unwrap(),
         &mut c.collision,
         &c.groundh,
         &c.mapl,
@@ -341,7 +341,7 @@ fn load_locations_wall_blocks_collision_without_model() {
     // setWall no-ops on a missing model, but the wall still blocks walking
     // (TS 924-928)
     assert_ne!(c.collision[0].flags[2][2] & CollisionFlag::W_W, 0);
-    assert!(c.world.get_wall(0, 2, 2).is_none());
+    assert!(c.world.as_deref().unwrap().get_wall(0, 2, 2).is_none());
 }
 
 #[test]
@@ -359,7 +359,7 @@ fn load_locations_skips_out_of_area_tiles() {
     let src = [0x01, 0x03, 0x00, 0x00, 0x00];
     build.load_locations(
         &c.cache,
-        &mut c.world,
+        c.world.as_deref_mut().unwrap(),
         &mut c.collision,
         &c.groundh,
         &c.mapl,
@@ -390,7 +390,7 @@ fn load_locations_places_at_offset_tiles() {
     // raw packet x/z (TS `this.addLoc(level, stx, stz, ...)` at 758)
     build.load_locations(
         &c.cache,
-        &mut c.world,
+        c.world.as_deref_mut().unwrap(),
         &mut c.collision,
         &c.groundh,
         &c.mapl,
@@ -447,19 +447,32 @@ fn finish_build_sets_quick_ground_after_load_ground() {
     });
     let mut build = ClientBuild::new();
     let src = ground_src(&[(0, 2, 2, &[82])]);
-    build.load_ground(&mut c.groundh, &mut c.mapl, &src, 0, 0, 0, 0);
-    c.world.fill_base_level(0);
+    build.load_ground(
+        std::sync::Arc::make_mut(&mut c.groundh),
+        std::sync::Arc::<Vec<Vec<Vec<u8>>>>::make_mut(&mut c.mapl),
+        &src,
+        0,
+        0,
+        0,
+        0,
+    );
+    c.world.as_deref_mut().unwrap().fill_base_level(0);
     build.finish_build(
         &c.cache,
         &c.tex_average,
-        &mut c.world,
+        c.world.as_deref_mut().unwrap(),
         &mut c.collision,
         &c.groundh,
         &c.mapl,
     );
 
     // the floor tile gets a PLAIN quick ground (t2 == 0 path, TS 254-273)
-    let sq = c.world.square(0, 2, 2).expect("floor tile square");
+    let sq = c
+        .world
+        .as_deref()
+        .unwrap()
+        .square(0, 2, 2)
+        .expect("floor tile square");
     assert!(
         sq.quick_ground.is_some(),
         "finishBuild must setGround at least one tile"
@@ -469,7 +482,7 @@ fn finish_build_sets_quick_ground_after_load_ground() {
     for level in 0..BuildArea::LEVELS {
         for x in 0..BuildArea::SIZE {
             for z in 0..BuildArea::SIZE {
-                if let Some(sq) = c.world.square(level, x, z) {
+                if let Some(sq) = c.world.as_deref().unwrap().square(level, x, z) {
                     if sq.quick_ground.is_some() || sq.ground.is_some() {
                         any = true;
                     }
@@ -490,7 +503,7 @@ fn unheaded_build_keeps_stamp_but_no_mesh_until_materialize() {
     let _r = Renderer::new(false);
     let mut c = client();
     let c = &mut *c;
-    c.world.overlay_mesh = false;
+    c.world.as_deref_mut().unwrap().overlay_mesh = false;
     Arc::get_mut(&mut c.cache).unwrap().flos.push(FloType {
         chroma: 10,
         underlay_hue: 5,
@@ -500,21 +513,34 @@ fn unheaded_build_keeps_stamp_but_no_mesh_until_materialize() {
     });
     let mut build = ClientBuild::new();
     let src = ground_src(&[(0, 2, 2, &[82])]);
-    build.load_ground(&mut c.groundh, &mut c.mapl, &src, 0, 0, 0, 0);
+    build.load_ground(
+        std::sync::Arc::make_mut(&mut c.groundh),
+        std::sync::Arc::<Vec<Vec<Vec<u8>>>>::make_mut(&mut c.mapl),
+        &src,
+        0,
+        0,
+        0,
+        0,
+    );
     // load_ground zeroes mapl per tile; plant the block flag after it
-    c.mapl[0][5][5] = MapFlag::BLOCK as u8;
-    c.world.fill_base_level(0);
+    c.mapl_mut()[0][5][5] = MapFlag::BLOCK as u8;
+    c.world.as_deref_mut().unwrap().fill_base_level(0);
     build.finish_build(
         &c.cache,
         &c.tex_average,
-        &mut c.world,
+        c.world.as_deref_mut().unwrap(),
         &mut c.collision,
         &c.groundh,
         &c.mapl,
     );
 
     // the sim kept the overlay typecodes ...
-    let sq = c.world.square(0, 2, 2).expect("floor tile square");
+    let sq = c
+        .world
+        .as_deref()
+        .unwrap()
+        .square(0, 2, 2)
+        .expect("floor tile square");
     assert!(
         sq.overlay_stamp.is_some(),
         "unheaded finishBuild must record the overlay stamp"
@@ -524,7 +550,7 @@ fn unheaded_build_keeps_stamp_but_no_mesh_until_materialize() {
     for level in 0..BuildArea::LEVELS {
         for x in 0..BuildArea::SIZE {
             for z in 0..BuildArea::SIZE {
-                if let Some(sq) = c.world.square(level, x, z) {
+                if let Some(sq) = c.world.as_deref().unwrap().square(level, x, z) {
                     if sq.quick_ground.is_some() || sq.ground.is_some() {
                         any_mesh = true;
                     }
@@ -547,11 +573,16 @@ fn unheaded_build_keeps_stamp_but_no_mesh_until_materialize() {
     // the renderer's first paint after the build consumes the pending
     // flag and materializes the mesh from the stamp
     assert!(
-        c.world.take_overlay_pending(),
+        c.world.as_deref_mut().unwrap().take_overlay_pending(),
         "finishBuild must flag the overlay materialize"
     );
-    c.world.materialize_overlay();
-    let sq = c.world.square(0, 2, 2).expect("floor tile square");
+    c.world.as_deref_mut().unwrap().materialize_overlay();
+    let sq = c
+        .world
+        .as_deref()
+        .unwrap()
+        .square(0, 2, 2)
+        .expect("floor tile square");
     assert!(
         sq.quick_ground.is_some(),
         "materialize_overlay must build the quick ground"
@@ -565,10 +596,10 @@ fn unheaded_build_keeps_stamp_but_no_mesh_until_materialize() {
 fn dematerialize_overlay_rearms_share_light() {
     let mut c = client();
     let c = &mut *c;
-    c.world.share_light_pending = false;
-    c.world.dematerialize_overlay();
+    c.world.as_deref_mut().unwrap().share_light_pending = false;
+    c.world.as_deref_mut().unwrap().dematerialize_overlay();
     assert!(
-        c.world.take_share_light_pending(),
+        c.world.as_deref_mut().unwrap().take_share_light_pending(),
         "detach must re-arm share_light for the next head"
     );
 }
@@ -581,11 +612,11 @@ fn set_draw_true_enables_overlay_mesh_for_later_set_ground() {
     let mut c = client();
     let c = &mut *c;
     c.set_draw(false);
-    c.world.overlay_mesh = c.draw;
-    assert!(!c.world.overlay_mesh);
+    c.world.as_deref_mut().unwrap().overlay_mesh = c.draw;
+    assert!(!c.world.as_deref().unwrap().overlay_mesh);
     c.set_draw(true);
     assert!(
-        c.world.overlay_mesh,
+        c.world.as_deref().unwrap().overlay_mesh,
         "headed attach must flip overlay_mesh so live set_ground writes verts"
     );
 }
@@ -596,7 +627,7 @@ fn set_draw_true_enables_overlay_mesh_for_later_set_ground() {
 fn ground_stamp_materializes_the_mesh_a_headed_build_writes() {
     let _r = Renderer::new(false);
     let mut unheaded = client();
-    unheaded.world.overlay_mesh = false;
+    unheaded.world.as_deref_mut().unwrap().overlay_mesh = false;
     let mut headed = client();
     headed.set_draw(true);
 
@@ -623,12 +654,12 @@ fn ground_stamp_materializes_the_mesh_a_headed_build_writes() {
             0x99,
             0xaa,
         );
-        unheaded.world.set_ground(
+        unheaded.world.as_deref_mut().unwrap().set_ground(
             args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, args.9,
             args.10, args.11, args.12, args.13, args.14, args.15, args.16, args.17, args.18,
             args.19,
         );
-        headed.world.set_ground(
+        headed.world.as_deref_mut().unwrap().set_ground(
             args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, args.9,
             args.10, args.11, args.12, args.13, args.14, args.15, args.16, args.17, args.18,
             args.19,
@@ -637,15 +668,19 @@ fn ground_stamp_materializes_the_mesh_a_headed_build_writes() {
 
     assert!(unheaded
         .world
+        .as_deref()
+        .unwrap()
         .square(0, 2, 2)
         .expect("stamp tile")
         .ground
         .is_none());
-    unheaded.world.materialize_overlay();
+    unheaded.world.as_deref_mut().unwrap().materialize_overlay();
 
     for (x, z) in [(2, 2), (3, 3)] {
         let got = unheaded
             .world
+            .as_deref()
+            .unwrap()
             .square(0, x, z)
             .expect("materialized tile")
             .ground
@@ -653,6 +688,8 @@ fn ground_stamp_materializes_the_mesh_a_headed_build_writes() {
             .expect("overlay mesh");
         let want = headed
             .world
+            .as_deref()
+            .unwrap()
             .square(0, x, z)
             .expect("headed tile")
             .ground
@@ -691,12 +728,12 @@ fn finish_build_blocks_map_flag_block_tiles() {
     let _r = Renderer::new(false);
     let mut c = client();
     let c = &mut *c;
-    c.mapl[0][2][2] = MapFlag::BLOCK as u8;
+    c.mapl_mut()[0][2][2] = MapFlag::BLOCK as u8;
     let mut build = ClientBuild::new();
     build.finish_build(
         &c.cache,
         &c.tex_average,
-        &mut c.world,
+        c.world.as_deref_mut().unwrap(),
         &mut c.collision,
         &c.groundh,
         &c.mapl,
@@ -712,12 +749,12 @@ fn finish_build_link_below_blocks_lower_level() {
     let c = &mut *c;
     // a level-1 Block with LinkBelow lands on level 0's collision grid
     // (TS 79-87: trueLevel = level - 1)
-    c.mapl[1][2][2] = (MapFlag::BLOCK | MapFlag::LINK_BELOW) as u8;
+    c.mapl_mut()[1][2][2] = (MapFlag::BLOCK | MapFlag::LINK_BELOW) as u8;
     let mut build = ClientBuild::new();
     build.finish_build(
         &c.cache,
         &c.tex_average,
-        &mut c.world,
+        c.world.as_deref_mut().unwrap(),
         &mut c.collision,
         &c.groundh,
         &c.mapl,
@@ -747,7 +784,7 @@ fn finish_build_clamps_hue_and_lig_off() {
         build.finish_build(
             &c.cache,
             &c.tex_average,
-            &mut c.world,
+            c.world.as_deref_mut().unwrap(),
             &mut c.collision,
             &c.groundh,
             &c.mapl,
@@ -772,10 +809,10 @@ fn finish_build_push_down_link_below() {
     let mut c = client();
     let c = &mut *c;
     c.set_draw(true);
-    c.world.fill_base_level(0);
+    c.world.as_deref_mut().unwrap().fill_base_level(0);
     // a level-1 PLAIN tile at (2,2); LinkBelow pushes it down to level 0
     // (TS 333-339 + World.pushDown)
-    c.world.set_ground(
+    c.world.as_deref_mut().unwrap().set_ground(
         1,
         2,
         2,
@@ -797,17 +834,22 @@ fn finish_build_push_down_link_below() {
         0,
         0,
     );
-    c.mapl[1][2][2] = MapFlag::LINK_BELOW as u8;
+    c.mapl_mut()[1][2][2] = MapFlag::LINK_BELOW as u8;
     let mut build = ClientBuild::new();
     build.finish_build(
         &c.cache,
         &c.tex_average,
-        &mut c.world,
+        c.world.as_deref_mut().unwrap(),
         &mut c.collision,
         &c.groundh,
         &c.mapl,
     );
-    let sq = c.world.square(0, 2, 2).expect("pushed-down tile");
+    let sq = c
+        .world
+        .as_deref()
+        .unwrap()
+        .square(0, 2, 2)
+        .expect("pushed-down tile");
     assert_eq!(sq.level, 0);
     assert!(sq.quick_ground.is_some());
 }
@@ -827,7 +869,7 @@ fn finish_build_clears_flat_floor_occluder_bits() {
     build.finish_build(
         &c.cache,
         &c.tex_average,
-        &mut c.world,
+        c.world.as_deref_mut().unwrap(),
         &mut c.collision,
         &c.groundh,
         &c.mapl,
@@ -847,20 +889,23 @@ fn finish_build_hooks_share_light() {
     // vertices exactly as the old `finishBuild` hook did.
     let mut c = client();
     let c = &mut *c;
-    c.world.set_wall(0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    c.world
+        .as_deref_mut()
+        .unwrap()
+        .set_wall(0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
     let mut build = ClientBuild::new();
     build.finish_build(
         &c.cache,
         &c.tex_average,
-        &mut c.world,
+        c.world.as_deref_mut().unwrap(),
         &mut c.collision,
         &c.groundh,
         &c.mapl,
     );
 
     assert!(
-        c.world.take_share_light_pending(),
+        c.world.as_deref_mut().unwrap().take_share_light_pending(),
         "finishBuild must flag the render-side share_light"
     );
 
@@ -880,7 +925,7 @@ fn finish_build_hooks_share_light() {
     model.calculate_normals(64, 768, -50, -10, -50, false);
     let mut rw = RenderWorld::new();
     rw.set_wall_model(
-        &c.world,
+        c.world.as_deref().unwrap(),
         0,
         2,
         2,
@@ -888,11 +933,11 @@ fn finish_build_hooks_share_light() {
         None,
     )
     .unwrap();
-    rw.share_light(&mut c.world, 64, 768, -50, -10, -50)
+    rw.share_light(c.world.as_deref_mut().unwrap(), 64, 768, -50, -10, -50)
         .unwrap();
 
     let SceneModel::Model(m) = rw
-        .wall_model1(&c.world, &c.cache, 0, 0, 2, 2)
+        .wall_model1(c.world.as_deref().unwrap(), &c.cache, 0, 0, 2, 2)
         .unwrap()
         .expect("wall model1")
     else {
@@ -925,7 +970,7 @@ fn finish_build_clears_wall_occluder_bits() {
     build.finish_build(
         &c.cache,
         &c.tex_average,
-        &mut c.world,
+        c.world.as_deref_mut().unwrap(),
         &mut c.collision,
         &c.groundh,
         &c.mapl,
@@ -950,17 +995,30 @@ fn finish_build_magenta_overlay_floor() {
     // opcode 2: floort2 = 1 (the g1b), floors = 0 -> DIAGONAL overlay, so
     // the t2 > 0 branch runs the magenta path (TS 280-318)
     let src = ground_src(&[(0, 2, 2, &[2, 1])]);
-    build.load_ground(&mut c.groundh, &mut c.mapl, &src, 0, 0, 0, 0);
-    c.world.fill_base_level(0);
+    build.load_ground(
+        std::sync::Arc::make_mut(&mut c.groundh),
+        std::sync::Arc::<Vec<Vec<Vec<u8>>>>::make_mut(&mut c.mapl),
+        &src,
+        0,
+        0,
+        0,
+        0,
+    );
+    c.world.as_deref_mut().unwrap().fill_base_level(0);
     build.finish_build(
         &c.cache,
         &c.tex_average,
-        &mut c.world,
+        c.world.as_deref_mut().unwrap(),
         &mut c.collision,
         &c.groundh,
         &c.mapl,
     );
-    let sq = c.world.square(0, 2, 2).expect("overlay tile square");
+    let sq = c
+        .world
+        .as_deref()
+        .unwrap()
+        .square(0, 2, 2)
+        .expect("overlay tile square");
     assert!(sq.quick_ground.is_some());
 }
 
@@ -980,18 +1038,28 @@ fn finish_build_textured_overlay_uses_tex_average() {
     c.tex_average[0] = 0x00aabb;
     let mut build = ClientBuild::new();
     let src = ground_src(&[(0, 2, 2, &[2, 1])]);
-    build.load_ground(&mut c.groundh, &mut c.mapl, &src, 0, 0, 0, 0);
-    c.world.fill_base_level(0);
+    build.load_ground(
+        std::sync::Arc::make_mut(&mut c.groundh),
+        std::sync::Arc::<Vec<Vec<Vec<u8>>>>::make_mut(&mut c.mapl),
+        &src,
+        0,
+        0,
+        0,
+        0,
+    );
+    c.world.as_deref_mut().unwrap().fill_base_level(0);
     build.finish_build(
         &c.cache,
         &c.tex_average,
-        &mut c.world,
+        c.world.as_deref_mut().unwrap(),
         &mut c.collision,
         &c.groundh,
         &c.mapl,
     );
     let stamp = c
         .world
+        .as_deref()
+        .unwrap()
         .square(0, 2, 2)
         .and_then(|sq| sq.overlay_stamp.as_deref().copied())
         .expect("stamp");
@@ -1041,7 +1109,7 @@ fn ground_tile_visible_gates_force_high_detail_in_low_mem() {
     let c = &mut *c;
     // low-mem: a ForceHighDetail tile's ground is culled by the finishBuild
     // gate; high-mem ignores the flag (Java `(mapl[...] & 0x10) == 0`).
-    c.mapl[0][2][2] = MapFlag::FORCE_HIGH_DETAIL as u8;
+    c.mapl_mut()[0][2][2] = MapFlag::FORCE_HIGH_DETAIL as u8;
     assert!(!ClientBuild::ground_tile_visible(&c.mapl, 0, 2, 2, true, 0));
     assert!(ClientBuild::ground_tile_visible(&c.mapl, 0, 2, 2, false, 0));
 }
@@ -1061,13 +1129,13 @@ fn fade_adjacent_level0_seam() {
     let _r = Renderer::new(false);
     let mut c = client();
     let c = &mut *c;
-    c.groundh[0][64][5] = 100;
-    c.groundh[0][65][5] = 50;
-    c.groundh[0][5][64] = 100;
-    c.groundh[0][5][65] = 50;
+    c.groundh_mut()[0][64][5] = 100;
+    c.groundh_mut()[0][65][5] = 50;
+    c.groundh_mut()[0][5][64] = 100;
+    c.groundh_mut()[0][5][65] = 50;
     let mut build = ClientBuild::new();
     // the TS mapBuild call is fadeAdjacent(z, x, 64, 64)
-    build.fade_adjacent(&mut c.groundh, 0, 0, 64, 64);
+    build.fade_adjacent(c.groundh_mut(), 0, 0, 64, 64);
     assert_eq!(c.groundh[0][64][5], 50, "east seam inherits x + 1");
     assert_eq!(c.groundh[0][5][64], 50, "south seam inherits z + 1");
     assert_eq!(build.shadow[0][10][10], 127);
@@ -1089,8 +1157,20 @@ fn scene_model_ids_protects_placed_loc_models() {
     c.cache = Arc::new(cache);
     // A wall whose typecode decodes to loc id 0 (`x + z<<7 + 0x40000000`,
     // the `addLoc` layout). Its model 42 must survive lowmem's unload.
-    c.world
-        .set_wall(0, 2, 2, 0, 0, 0, 2 + (2 << 7) + 0x40000000, 0, 0, 0, 0, 0);
+    c.world.as_deref_mut().unwrap().set_wall(
+        0,
+        2,
+        2,
+        0,
+        0,
+        0,
+        2 + (2 << 7) + 0x40000000,
+        0,
+        0,
+        0,
+        0,
+        0,
+    );
     let used = c.scene_model_ids(64);
     assert!(
         used[42],
@@ -1113,11 +1193,23 @@ fn scene_model_ids_protects_push_down_linked_walls() {
         ..LocType::default()
     });
     c.cache = Arc::new(cache);
-    c.world
-        .set_wall(0, 2, 2, 0, 0, 0, 2 + (2 << 7) + 0x40000000, 0, 0, 0, 0, 0);
-    c.world.push_down(2, 2);
+    c.world.as_deref_mut().unwrap().set_wall(
+        0,
+        2,
+        2,
+        0,
+        0,
+        0,
+        2 + (2 << 7) + 0x40000000,
+        0,
+        0,
+        0,
+        0,
+        0,
+    );
+    c.world.as_deref_mut().unwrap().push_down(2, 2);
     assert!(
-        c.world.get_wall(0, 2, 2).is_none(),
+        c.world.as_deref().unwrap().get_wall(0, 2, 2).is_none(),
         "push_down must move the wall off the level-0 slot"
     );
     let used = c.scene_model_ids(64);

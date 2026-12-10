@@ -242,10 +242,7 @@ impl Client {
                             for tz in z..z + 8 {
                                 if (0..104).contains(&tx)
                                     && (0..104).contains(&tz)
-                                    && self.ground_obj[self.minusedlevel as usize][tx as usize]
-                                        [tz as usize]
-                                        .take()
-                                        .is_some()
+                                    && self.ground_obj.take(self.minusedlevel, tx, tz).is_some()
                                 {
                                     self.show_object(tx, tz);
                                 }
@@ -287,8 +284,8 @@ impl Client {
                         Z::ObjectReveal { receiver_id, .. } if *receiver_id == self.self_slot => {}
                         Z::ObjAdd { object, count, .. } | Z::ObjectReveal { object, count, .. } => {
                             // Java 8659-8666 and 8717-8733: append and sort.
-                            self.ground_obj[self.minusedlevel as usize][x as usize][z as usize]
-                                .get_or_insert_with(|| Box::new(LinkList::new()))
+                            self.ground_obj
+                                .get_or_insert(self.minusedlevel, x, z)
                                 .push(ClientObj::new(*object, *count));
                             self.show_object(x, z);
                         }
@@ -300,8 +297,7 @@ impl Client {
                         } => {
                             // Java Client.java:8734-8753 matches the masked ID
                             // and old count, updates only the first match, sorts.
-                            if let Some(objects) = &mut self.ground_obj[self.minusedlevel as usize]
-                                [x as usize][z as usize]
+                            if let Some(objects) = self.ground_obj.get_mut(self.minusedlevel, x, z)
                             {
                                 let mut node = objects.head();
                                 while let Some(obj) = node {
@@ -317,9 +313,8 @@ impl Client {
                         Z::ObjDel { object, .. } => {
                             // Java Client.java:8822-8842 removes only the first
                             // matching ID, then clears an empty stack and sorts.
-                            let cell = &mut self.ground_obj[self.minusedlevel as usize][x as usize]
-                                [z as usize];
-                            if let Some(objects) = cell {
+                            if let Some(objects) = self.ground_obj.get_mut(self.minusedlevel, x, z)
+                            {
                                 let mut node = objects.head();
                                 while let Some(obj) = node {
                                     if obj.id == *object {
@@ -329,7 +324,7 @@ impl Client {
                                     node = objects.next_node();
                                 }
                                 if objects.head().is_none() {
-                                    *cell = None;
+                                    self.ground_obj.set(self.minusedlevel, x, z, None);
                                 }
                                 self.show_object(x, z);
                             }
@@ -1210,6 +1205,7 @@ impl Client {
                 self.map_build_ground_file.resize(count, -1);
                 self.map_build_location_file.clear();
                 self.map_build_location_file.resize(count, -1);
+                self.reset_released_squares();
 
                 // Client.java:8182-8233: unique source squares, first appearance
                 // order, land request before locations, without tutorial skips.
@@ -1234,12 +1230,19 @@ impl Client {
         }
     }
 
-    pub(super) fn load_region_ground_377(&mut self, build: &mut ClientBuild) {
+    pub(super) fn load_region_ground_377(
+        &self,
+        build: &mut ClientBuild,
+        ground: &[Option<Vec<u8>>],
+        groundh: &mut LevelHeightmaps,
+        mapl: &mut MapFlags,
+        collisions: &mut [Arc<CollisionMap>; 4],
+    ) {
         // Java Client.java:3556-3620. Keep missing-slot clearing interleaved
         // with loaded chunks: its left/bottom seams read preceding chunks.
         let region = self.map_build_region_377.as_ref().unwrap();
         let mut tiles = region.region_tiles().peekable();
-        for plane in 0..4 {
+        for (plane, collision) in collisions.iter_mut().enumerate() {
             for x in 0..13 {
                 for z in 0..13 {
                     let destination_x = x * 8;
@@ -1255,11 +1258,11 @@ impl Client {
                         if let Some(index) =
                             self.map_build_index.iter().position(|&id| id == square)
                         {
-                            if let Some(data) = &self.map_build_ground_data[index] {
+                            if let Some(data) = &ground[index] {
                                 build.load_ground_region(
-                                    &mut self.groundh,
-                                    &mut self.mapl,
-                                    &mut self.collision[plane],
+                                    groundh,
+                                    mapl,
+                                    Arc::make_mut(collision),
                                     data,
                                     plane,
                                     destination_x,
@@ -1275,7 +1278,7 @@ impl Client {
                     }
                     if !loaded {
                         ClientBuild::clear_ground_region(
-                            &mut self.groundh,
+                            groundh,
                             plane,
                             destination_x,
                             destination_z,
@@ -1288,25 +1291,33 @@ impl Client {
         for x in 0..13 {
             for z in 0..13 {
                 if slots[x * 13 + z] == -1 {
-                    build.fade_adjacent(&mut self.groundh, z as i32 * 8, x as i32 * 8, 8, 8);
+                    build.fade_adjacent(groundh, z as i32 * 8, x as i32 * 8, 8, 8);
                 }
             }
         }
     }
 
-    pub(super) fn load_region_locations_377(&mut self, build: &mut ClientBuild) {
+    pub(super) fn load_region_locations_377(
+        &self,
+        build: &mut ClientBuild,
+        location: &[Option<Vec<u8>>],
+        world: &mut World,
+        collision: &mut [Arc<CollisionMap>; 4],
+        groundh: &LevelHeightmaps,
+        mapl: &MapFlags,
+    ) {
         // Java Client.java:3571-3596 selects only the source chunk/plane.
         let region = self.map_build_region_377.as_ref().unwrap();
         for tile in region.region_tiles() {
             let square = ((tile.source_zone_x / 8) << 8) + tile.source_zone_z / 8;
             if let Some(index) = self.map_build_index.iter().position(|&id| id == square) {
-                if let Some(data) = &self.map_build_location_data[index] {
+                if let Some(data) = &location[index] {
                     build.load_locations_region(
                         &self.cache,
-                        &mut self.world,
-                        &mut self.collision,
-                        &self.groundh,
-                        &self.mapl,
+                        world,
+                        collision,
+                        groundh,
+                        mapl,
                         data,
                         tile.plane,
                         tile.destination_tile_x - self.map_build_base_x,
@@ -1343,7 +1354,11 @@ impl Client {
                 self.animate_wall(x, z, shape, angle, sequence, (sw, se, ne, nw));
             }
             LocLayer::WALL_DECOR => {
-                if let Some(decor) = self.world.get_decor_mut(self.minusedlevel, x, z) {
+                if let Some(decor) = self
+                    .world
+                    .as_deref_mut()
+                    .and_then(|w| w.get_decor_mut(self.minusedlevel, x, z))
+                {
                     decor.anim_seq = sequence;
                     decor.anim_shape = 4;
                     decor.anim_angle = 0;
@@ -1351,11 +1366,17 @@ impl Client {
                     decor.h_se = se;
                     decor.h_ne = ne;
                     decor.h_nw = nw;
-                    self.world.bump_loc_stamp(self.minusedlevel, x, z, layer);
+                    if let Some(w) = self.world.as_deref_mut() {
+                        w.bump_loc_stamp(self.minusedlevel, x, z, layer);
+                    }
                 }
             }
             LocLayer::GROUND => {
-                if let Some(scene) = self.world.get_scene_mut(self.minusedlevel, x, z) {
+                if let Some(scene) = self
+                    .world
+                    .as_deref_mut()
+                    .and_then(|w| w.get_scene_mut(self.minusedlevel, x, z))
+                {
                     scene.anim_seq = sequence;
                     scene.anim_shape = shape;
                     scene.anim_angle = angle;
@@ -1367,7 +1388,11 @@ impl Client {
                 }
             }
             LocLayer::GROUND_DECOR => {
-                if let Some(decor) = self.world.get_gd_mut(self.minusedlevel, x, z) {
+                if let Some(decor) = self
+                    .world
+                    .as_deref_mut()
+                    .and_then(|w| w.get_gd_mut(self.minusedlevel, x, z))
+                {
                     decor.anim_seq = sequence;
                     decor.anim_shape = 22;
                     decor.anim_angle = angle;
@@ -1375,7 +1400,9 @@ impl Client {
                     decor.h_se = se;
                     decor.h_ne = ne;
                     decor.h_nw = nw;
-                    self.world.bump_loc_stamp(self.minusedlevel, x, z, layer);
+                    if let Some(w) = self.world.as_deref_mut() {
+                        w.bump_loc_stamp(self.minusedlevel, x, z, layer);
+                    }
                 }
             }
             _ => unreachable!("validated location shape"),
@@ -1393,7 +1420,11 @@ impl Client {
         let level = self.minusedlevel;
         let loop_cycle = self.loop_cycle;
         let (sw, se, ne, nw) = heights;
-        let Some(wall) = self.world.get_wall_mut(level, x, z) else {
+        let Some(wall) = self
+            .world
+            .as_deref_mut()
+            .and_then(|w| w.get_wall_mut(level, x, z))
+        else {
             return;
         };
 
@@ -1430,7 +1461,9 @@ impl Client {
         wall.h_se = se;
         wall.h_ne = ne;
         wall.h_nw = nw;
-        self.world.bump_loc_stamp(level, x, z, LocLayer::WALL);
+        if let Some(w) = self.world.as_deref_mut() {
+            w.bump_loc_stamp(level, x, z, LocLayer::WALL);
+        }
     }
 
     fn apply_players_377(&mut self, mut info: PlayerInfo377<'_>) -> R289Publication {
@@ -2663,7 +2696,7 @@ mod tests {
         client.minusedlevel = 2;
         for x in 10..=11 {
             for z in 19..=20 {
-                client.groundh[2][x][z] = 300;
+                client.groundh_mut()[2][x][z] = 300;
             }
         }
         let bytes = [0x23, 0, 86, 124, 0, 4];
@@ -2858,12 +2891,18 @@ mod tests {
         let generation = client.gens.scene;
         client.dispatch_packet_377(107, &mut add).unwrap();
         assert_eq!(client.gens.scene, generation + 1);
-        let objects = client.ground_obj[0][10][19].as_mut().unwrap();
+        let objects = client.ground_obj.get_mut(0, 10, 19).unwrap();
         let obj = objects.head().unwrap();
         assert_eq!((obj.id, obj.count), (1, 3));
         assert!(objects.next_node().is_none());
         assert_eq!(
-            client.world.ground_object_at(0, 10, 19).unwrap().top,
+            client
+                .world
+                .as_deref()
+                .unwrap()
+                .ground_object_at(0, 10, 19)
+                .unwrap()
+                .top,
             Some((1, 3))
         );
 
@@ -2885,13 +2924,18 @@ mod tests {
         // Deletion masks bit 15 and uses g1_alt1(tile).
         let mut delete = Packet::new(vec![128, 129, 163]);
         client.dispatch_packet_377(208, &mut delete).unwrap();
-        let objects = client.ground_obj[0][10][19].as_mut().unwrap();
+        let objects = client.ground_obj.get_mut(0, 10, 19).unwrap();
         assert_eq!(objects.head().unwrap().id, 1);
         assert!(objects.next_node().is_none());
         let mut delete = Packet::new(vec![0, 129, 163]);
         client.dispatch_packet_377(208, &mut delete).unwrap();
-        assert!(client.ground_obj[0][10][19].is_none());
-        assert!(client.world.ground_object_at(0, 10, 19).is_none());
+        assert!(client.ground_obj.get(0, 10, 19).is_none());
+        assert!(client
+            .world
+            .as_deref()
+            .unwrap()
+            .ground_object_at(0, 10, 19)
+            .is_none());
     }
 
     #[test]
@@ -2905,9 +2949,9 @@ mod tests {
         for count in [5, 5, 4] {
             objects.push(ClientObj::new(0, count));
         }
-        client.ground_obj[0][10][19] = Some(Box::new(objects));
+        client.ground_obj.set(0, 10, 19, Some(objects));
         fn counts(client: &mut Client) -> Vec<i32> {
-            let objects = client.ground_obj[0][10][19].as_mut().unwrap();
+            let objects = client.ground_obj.get_mut(0, 10, 19).unwrap();
             let mut values = Vec::new();
             let mut node = objects.head();
             while let Some(obj) = node {
@@ -2949,7 +2993,7 @@ mod tests {
         assert_eq!(counts(&mut client), [4, 5, 9]);
         let mut absent = Packet::new(vec![0x22, 0, 0, 0, 5, 0, 9]);
         client.dispatch_packet_377(121, &mut absent).unwrap();
-        assert!(client.ground_obj[0][10][18].is_none());
+        assert!(client.ground_obj.get(0, 10, 18).is_none());
     }
 
     #[test]
@@ -2968,7 +3012,7 @@ mod tests {
             assert!(client.dispatch_packet_377(106, &mut packet).is_err());
             assert_eq!(packet.pos, 0);
             assert_eq!(client.gens.scene, generation);
-            assert!(client.ground_obj[0][10][19].is_none());
+            assert!(client.ground_obj.get(0, 10, 19).is_none());
         }
         for invalid in [
             vec![163, 132, 0, 0, 130, 0, 136],   // missing object 2
@@ -2978,21 +3022,27 @@ mod tests {
             assert!(client.dispatch_packet_377(106, &mut packet).is_err());
             assert_eq!(packet.pos, 0);
             assert_eq!(client.gens.scene, generation);
-            assert!(client.ground_obj[0][10][19].is_none());
+            assert!(client.ground_obj.get(0, 10, 19).is_none());
         }
         let mut packet = Packet::new(bytes.to_vec());
         client.dispatch_packet_377(106, &mut packet).unwrap();
         assert_eq!(packet.pos, bytes.len());
         assert_eq!(client.gens.scene, generation + 1);
         assert_eq!(
-            client.world.ground_object_at(0, 10, 19).unwrap().top,
+            client
+                .world
+                .as_deref()
+                .unwrap()
+                .ground_object_at(0, 10, 19)
+                .unwrap()
+                .top,
             Some((1, 4))
         );
         // The owner already sees the private object. Do not duplicate it.
         let mut owner = Packet::new(vec![163, 137, 0, 0, 129, 0, 135]);
         client.dispatch_packet_377(106, &mut owner).unwrap();
         assert_eq!(owner.pos, bytes.len());
-        let objects = client.ground_obj[0][10][19].as_mut().unwrap();
+        let objects = client.ground_obj.get_mut(0, 10, 19).unwrap();
         let obj = objects.head().unwrap();
         assert_eq!((obj.id, obj.count), (1, 4));
         assert!(objects.next_node().is_none());
@@ -3000,7 +3050,7 @@ mod tests {
         let mut broadcast = Packet::new(vec![163, 137, 0, 0, 129, 255, 127]);
         client.dispatch_packet_377(106, &mut broadcast).unwrap();
         assert_eq!(broadcast.pos, bytes.len());
-        let objects = client.ground_obj[0][10][19].as_mut().unwrap();
+        let objects = client.ground_obj.get_mut(0, 10, 19).unwrap();
         let mut counts = Vec::new();
         let mut node = objects.head();
         while let Some(obj) = node {
@@ -3015,7 +3065,7 @@ mod tests {
         let mut outside = Packet::new(bytes.to_vec());
         client.dispatch_packet_377(106, &mut outside).unwrap();
         assert_eq!(outside.pos, bytes.len());
-        assert!(client.ground_obj[0][103][103].is_none());
+        assert!(client.ground_obj.get(0, 103, 103).is_none());
     }
 
     #[test]
@@ -3047,14 +3097,14 @@ mod tests {
             assert_eq!(packet.pos, 0);
             assert_eq!(client.gens.scene, generation);
             assert_eq!((client.zone_update_x, client.zone_update_z), (8, 16));
-            assert!(client.ground_obj[0][69][70].is_none());
+            assert!(client.ground_obj.get(0, 69, 70).is_none());
         }
         let mut packet = Packet::new(bytes.to_vec());
         client.dispatch_packet_377(183, &mut packet).unwrap();
         assert_eq!(packet.pos, bytes.len());
         assert_eq!((client.zone_update_x, client.zone_update_z), (64, 64));
         assert_eq!(client.gens.scene, generation + 1);
-        let objects = client.ground_obj[0][69][70].as_mut().unwrap();
+        let objects = client.ground_obj.get_mut(0, 69, 70).unwrap();
         let mut values = Vec::new();
         let mut node = objects.head();
         while let Some(obj) = node {
@@ -3063,7 +3113,12 @@ mod tests {
         }
         values.sort_unstable();
         assert_eq!(values, [(2134, 1), (2530, 1)]);
-        assert!(client.world.ground_object_at(0, 69, 70).is_some());
+        assert!(client
+            .world
+            .as_deref()
+            .unwrap()
+            .ground_object_at(0, 69, 70)
+            .is_some());
     }
 
     #[test]
@@ -3083,13 +3138,18 @@ mod tests {
             assert_eq!(packet.pos, 0);
             assert_eq!(client.gens.scene, generation);
             assert_eq!((client.zone_update_x, client.zone_update_z), (0, 0));
-            assert!(client.ground_obj[0][10][19].is_none());
+            assert!(client.ground_obj.get(0, 10, 19).is_none());
         }
         let mut packet = Packet::new(vec![8, 144, 107, 0, 0, 221, 0, 129, 208, 0, 128, 163]);
         client.dispatch_packet_377(183, &mut packet).unwrap();
         assert_eq!((client.zone_update_x, client.zone_update_z), (8, 16));
-        assert!(client.ground_obj[0][10][19].is_none());
-        assert!(client.world.ground_object_at(0, 10, 19).is_none());
+        assert!(client.ground_obj.get(0, 10, 19).is_none());
+        assert!(client
+            .world
+            .as_deref()
+            .unwrap()
+            .ground_object_at(0, 10, 19)
+            .is_none());
     }
 
     #[test]
@@ -3810,21 +3870,29 @@ mod tests {
         let mut client = client_with_cache(cache);
         client.zone_update_x = 8;
         client.zone_update_z = 16;
-        client.groundh[0][12][19] = 100;
-        client.groundh[0][13][19] = 200;
-        client.groundh[0][13][20] = 300;
-        client.groundh[0][12][20] = 400;
+        client.groundh_mut()[0][12][19] = 100;
+        client.groundh_mut()[0][13][19] = 200;
+        client.groundh_mut()[0][13][20] = 300;
+        client.groundh_mut()[0][12][20] = 400;
         client
             .world
+            .as_deref_mut()
+            .unwrap()
             .set_wall(0, 12, 19, 0, 1, 2, 0x40000000, 0, 0, 0, 0, 0);
         client
             .world
+            .as_deref_mut()
+            .unwrap()
             .set_decor(0, 12, 19, 0, 0, 0, 0x40000000, 0, 0, 0, 0, 0, 0, 0);
         assert!(client
             .world
+            .as_deref_mut()
+            .unwrap()
             .add_scenery(0, 12, 19, 0, 0x40000000, 0, 1, 1, 0, 0, 0, 0, 0));
         client
             .world
+            .as_deref_mut()
+            .unwrap()
             .set_ground_decor(0, 12, 19, 0, 0x40000000, 0, 0, 0, 0, 0);
         client
     }
@@ -3836,9 +3904,19 @@ mod tests {
             let generation = client.gens.scene;
             let layer = LOC_SHAPE_TO_LAYER[shape as usize];
             let stamp = if layer == LocLayer::GROUND {
-                client.world.get_scene(0, 12, 19).unwrap().model_stamp
+                client
+                    .world
+                    .as_deref()
+                    .unwrap()
+                    .get_scene(0, 12, 19)
+                    .unwrap()
+                    .model_stamp
             } else {
-                client.world.loc_model_stamp(0, 12, 19, layer)
+                client
+                    .world
+                    .as_deref()
+                    .unwrap()
+                    .loc_model_stamp(0, 12, 19, layer)
             };
             // Java 8668-8716: BE sequence, +128 shape/angle byte, raw tile.
             let info = ((shape << 2) | angle) as u8;
@@ -3846,7 +3924,12 @@ mod tests {
             client.dispatch_packet_377(142, &mut packet).unwrap();
             let actual = match layer {
                 LocLayer::WALL => {
-                    let wall = client.world.get_wall(0, 12, 19).unwrap();
+                    let wall = client
+                        .world
+                        .as_deref()
+                        .unwrap()
+                        .get_wall(0, 12, 19)
+                        .unwrap();
                     (
                         wall.anim_seq,
                         wall.anim_shape,
@@ -3858,7 +3941,12 @@ mod tests {
                     )
                 }
                 LocLayer::WALL_DECOR => {
-                    let decor = client.world.get_decor(0, 12, 19).unwrap();
+                    let decor = client
+                        .world
+                        .as_deref()
+                        .unwrap()
+                        .get_decor(0, 12, 19)
+                        .unwrap();
                     (
                         decor.anim_seq,
                         decor.anim_shape,
@@ -3870,7 +3958,12 @@ mod tests {
                     )
                 }
                 LocLayer::GROUND => {
-                    let scene = client.world.get_scene(0, 12, 19).unwrap();
+                    let scene = client
+                        .world
+                        .as_deref()
+                        .unwrap()
+                        .get_scene(0, 12, 19)
+                        .unwrap();
                     (
                         scene.anim_seq,
                         scene.anim_shape,
@@ -3882,7 +3975,7 @@ mod tests {
                     )
                 }
                 LocLayer::GROUND_DECOR => {
-                    let decor = client.world.get_gd(0, 12, 19).unwrap();
+                    let decor = client.world.as_deref().unwrap().get_gd(0, 12, 19).unwrap();
                     (
                         decor.anim_seq,
                         decor.anim_shape,
@@ -3910,9 +4003,19 @@ mod tests {
                 (1, expected_shape, expected_angle, 100, 200, 300, 400)
             );
             let next_stamp = if layer == LocLayer::GROUND {
-                client.world.get_scene(0, 12, 19).unwrap().model_stamp
+                client
+                    .world
+                    .as_deref()
+                    .unwrap()
+                    .get_scene(0, 12, 19)
+                    .unwrap()
+                    .model_stamp
             } else {
-                client.world.loc_model_stamp(0, 12, 19, layer)
+                client
+                    .world
+                    .as_deref()
+                    .unwrap()
+                    .loc_model_stamp(0, 12, 19, layer)
             };
             assert_eq!(next_stamp, stamp.wrapping_add(1));
             assert_eq!(client.gens.scene, generation + 1);
@@ -3939,11 +4042,11 @@ mod tests {
         let mut client = client_with_cache(wall_animation_cache_377());
         client.zone_update_x = 8;
         client.zone_update_z = 16;
-        client.groundh[0][12][19] = 100;
-        client.groundh[0][13][19] = 200;
-        client.groundh[0][13][20] = 300;
-        client.groundh[0][12][20] = 400;
-        client.world.set_wall(
+        client.groundh_mut()[0][12][19] = 100;
+        client.groundh_mut()[0][13][19] = 200;
+        client.groundh_mut()[0][13][20] = 300;
+        client.groundh_mut()[0][12][20] = 400;
+        client.world.as_deref_mut().unwrap().set_wall(
             0,
             12,
             19,
@@ -3967,7 +4070,12 @@ mod tests {
         let mut packet = Packet::new(vec![0, 1, 128, 0x43]);
         client.dispatch_packet_377(142, &mut packet).unwrap();
 
-        let wall = client.world.get_wall(0, 12, 19).unwrap();
+        let wall = client
+            .world
+            .as_deref()
+            .unwrap()
+            .get_wall(0, 12, 19)
+            .unwrap();
         assert_eq!(wall.anim_seq, 1);
         assert_eq!(
             wall.wall_model2_state,
@@ -3993,6 +4101,8 @@ mod tests {
         client.dispatch_packet_377(142, &mut first).unwrap();
         let previous = client
             .world
+            .as_deref()
+            .unwrap()
             .get_wall(0, 12, 19)
             .unwrap()
             .wall_model2_state
@@ -4011,21 +4121,33 @@ mod tests {
         );
 
         client.loop_cycle = 104;
-        client.groundh[0][12][19] = 500;
-        client.groundh[0][13][19] = 600;
-        client.groundh[0][13][20] = 700;
-        client.groundh[0][12][20] = 800;
+        client.groundh_mut()[0][12][19] = 500;
+        client.groundh_mut()[0][13][19] = 600;
+        client.groundh_mut()[0][13][20] = 700;
+        client.groundh_mut()[0][12][20] = 800;
         let shape0_angle1 = 1u8;
         let mut second = Packet::new(vec![0, 2, shape0_angle1.wrapping_add(128), 0x43]);
         client.dispatch_packet_377(142, &mut second).unwrap();
 
-        let wall = client.world.get_wall(0, 12, 19).unwrap();
+        let wall = client
+            .world
+            .as_deref()
+            .unwrap()
+            .get_wall(0, 12, 19)
+            .unwrap();
         assert_eq!((wall.anim_seq, wall.anim_shape, wall.anim_angle), (2, 0, 1));
         assert_eq!(wall.wall_model2_state, Some(previous));
 
         let mut renderer = crate::render::RenderWorld::new();
         match renderer
-            .wall_model2(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+            .wall_model2(
+                client.world.as_deref().unwrap(),
+                &client.cache,
+                client.loop_cycle,
+                0,
+                12,
+                19,
+            )
             .expect("the render budget admits the fixture")
             .expect("cold resolution reconstructs prior field1538")
         {
@@ -4054,11 +4176,11 @@ mod tests {
         client.zone_update_x = 12;
         client.zone_update_z = 19;
         client.loop_cycle = 100;
-        client.groundh[0][12][19] = 100;
-        client.groundh[0][13][19] = 200;
-        client.groundh[0][13][20] = 300;
-        client.groundh[0][12][20] = 400;
-        client.world.set_wall(
+        client.groundh_mut()[0][12][19] = 100;
+        client.groundh_mut()[0][13][19] = 200;
+        client.groundh_mut()[0][13][20] = 300;
+        client.groundh_mut()[0][12][20] = 400;
+        client.world.as_deref_mut().unwrap().set_wall(
             0,
             12,
             19,
@@ -4129,7 +4251,7 @@ mod tests {
         let mut renderer = crate::render::RenderWorld::new();
         renderer
             .set_wall_model(
-                &client.world,
+                client.world.as_deref().unwrap(),
                 0,
                 12,
                 19,
@@ -4149,7 +4271,14 @@ mod tests {
         );
         assert_wall_anim(
             renderer
-                .wall_model1(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+                .wall_model1(
+                    client.world.as_deref().unwrap(),
+                    &client.cache,
+                    client.loop_cycle,
+                    0,
+                    12,
+                    19,
+                )
                 .expect("wall model resolves within the render budget"),
             4,
             crate::dash3d::LocShape::WALL_STRAIGHT,
@@ -4160,7 +4289,7 @@ mod tests {
         assert!(
             matches!(
                 renderer
-                .wall_model2(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+                .wall_model2(client.world.as_deref().unwrap(), &client.cache, client.loop_cycle, 0, 12, 19)
                 .expect("wall model resolves within the render budget"),
                 Some(crate::dash3d::SceneModel::Shared(model))
                     if std::sync::Arc::ptr_eq(model, &static_model2)
@@ -4169,14 +4298,21 @@ mod tests {
         );
 
         client.loop_cycle = 104;
-        client.groundh[0][12][19] = 500;
-        client.groundh[0][13][19] = 600;
-        client.groundh[0][13][20] = 700;
-        client.groundh[0][12][20] = 800;
+        client.groundh_mut()[0][12][19] = 500;
+        client.groundh_mut()[0][13][19] = 600;
+        client.groundh_mut()[0][13][20] = 700;
+        client.groundh_mut()[0][12][20] = 800;
         dispatch_legacy_wall_loc_anim(&mut client, revision, crate::dash3d::LocShape::WALL_L, 3, 5);
         assert_wall_anim(
             renderer
-                .wall_model1(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+                .wall_model1(
+                    client.world.as_deref().unwrap(),
+                    &client.cache,
+                    client.loop_cycle,
+                    0,
+                    12,
+                    19,
+                )
                 .expect("wall model resolves within the render budget"),
             5,
             2,
@@ -4186,7 +4322,14 @@ mod tests {
         );
         assert_wall_anim(
             renderer
-                .wall_model2(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+                .wall_model2(
+                    client.world.as_deref().unwrap(),
+                    &client.cache,
+                    client.loop_cycle,
+                    0,
+                    12,
+                    19,
+                )
                 .expect("wall model resolves within the render budget"),
             5,
             2,
@@ -4196,10 +4339,10 @@ mod tests {
         );
 
         client.loop_cycle = 108;
-        client.groundh[0][12][19] = 900;
-        client.groundh[0][13][19] = 1000;
-        client.groundh[0][13][20] = 1100;
-        client.groundh[0][12][20] = 1200;
+        client.groundh_mut()[0][12][19] = 900;
+        client.groundh_mut()[0][13][19] = 1000;
+        client.groundh_mut()[0][13][20] = 1100;
+        client.groundh_mut()[0][12][20] = 1200;
         dispatch_legacy_wall_loc_anim(
             &mut client,
             revision,
@@ -4209,7 +4352,14 @@ mod tests {
         );
         assert_wall_anim(
             renderer
-                .wall_model1(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+                .wall_model1(
+                    client.world.as_deref().unwrap(),
+                    &client.cache,
+                    client.loop_cycle,
+                    0,
+                    12,
+                    19,
+                )
                 .expect("wall model resolves within the render budget"),
             6,
             crate::dash3d::LocShape::WALL_STRAIGHT,
@@ -4219,7 +4369,14 @@ mod tests {
         );
         assert_wall_anim(
             renderer
-                .wall_model2(&client.world, &client.cache, client.loop_cycle, 0, 12, 19)
+                .wall_model2(
+                    client.world.as_deref().unwrap(),
+                    &client.cache,
+                    client.loop_cycle,
+                    0,
+                    12,
+                    19,
+                )
                 .expect("wall model resolves within the render budget"),
             5,
             2,
@@ -4244,7 +4401,13 @@ mod tests {
         let mut client = spinning_scene();
         client.ptype = 73;
         let generation = client.gens.scene;
-        let stamp = client.world.get_scene(0, 12, 19).unwrap().model_stamp;
+        let stamp = client
+            .world
+            .as_deref()
+            .unwrap()
+            .get_scene(0, 12, 19)
+            .unwrap()
+            .model_stamp;
         for bytes in [
             vec![0, 1, 168],
             vec![0, 1, 168, 0x43, 0],
@@ -4256,7 +4419,12 @@ mod tests {
             assert_eq!(packet.pos, 0);
             assert_eq!(client.ptype, 73);
             assert_eq!(client.gens.scene, generation);
-            let scene = client.world.get_scene(0, 12, 19).unwrap();
+            let scene = client
+                .world
+                .as_deref()
+                .unwrap()
+                .get_scene(0, 12, 19)
+                .unwrap();
             assert_eq!((scene.anim_seq, scene.model_stamp), (-1, stamp));
         }
         // A valid first child must not apply before an invalid second sequence.
@@ -4265,7 +4433,16 @@ mod tests {
         assert_eq!(enclosed.pos, 0);
         assert_eq!(client.ptype, 73);
         assert_eq!(client.gens.scene, generation);
-        assert_eq!(client.world.get_scene(0, 12, 19).unwrap().anim_seq, -1);
+        assert_eq!(
+            client
+                .world
+                .as_deref()
+                .unwrap()
+                .get_scene(0, 12, 19)
+                .unwrap()
+                .anim_seq,
+            -1
+        );
         assert_eq!((client.zone_update_x, client.zone_update_z), (8, 16));
     }
 
@@ -4275,17 +4452,39 @@ mod tests {
         client.zone_update_x = 96;
         assert!(client
             .world
+            .as_deref_mut()
+            .unwrap()
             .add_scenery(0, 102, 19, 0, 0x40000000, 0, 1, 1, 0, 0, 0, 0, 0));
         assert!(client
             .world
+            .as_deref_mut()
+            .unwrap()
             .add_scenery(0, 103, 19, 0, 0x40000000, 0, 1, 1, 0, 0, 0, 0, 0));
         for tile in [0x03, 0x63, 0x73] {
             let mut packet = Packet::new(vec![0, 1, 168, tile]);
             client.dispatch_packet_377(142, &mut packet).unwrap();
             assert_eq!(packet.pos, 4);
         }
-        assert_eq!(client.world.get_scene(0, 102, 19).unwrap().anim_seq, 1);
-        assert_eq!(client.world.get_scene(0, 103, 19).unwrap().anim_seq, -1);
+        assert_eq!(
+            client
+                .world
+                .as_deref()
+                .unwrap()
+                .get_scene(0, 102, 19)
+                .unwrap()
+                .anim_seq,
+            1
+        );
+        assert_eq!(
+            client
+                .world
+                .as_deref()
+                .unwrap()
+                .get_scene(0, 103, 19)
+                .unwrap()
+                .anim_seq,
+            -1
+        );
         assert!(client.ingame);
     }
 
