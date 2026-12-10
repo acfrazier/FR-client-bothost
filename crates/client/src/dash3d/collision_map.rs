@@ -17,6 +17,7 @@ impl BuildArea {
 
 const SIZE: i32 = BuildArea::SIZE;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CollisionMap {
     pub start_x: i32,
     pub start_z: i32,
@@ -26,6 +27,11 @@ pub struct CollisionMap {
 }
 
 impl CollisionMap {
+    /// The flags as one flat row-major `x * SIZE + z` slice.
+    pub fn flat_flags(&self) -> &[i32] {
+        self.flags.as_flattened()
+    }
+
     pub fn index(x: i32, z: i32) -> usize {
         (x * SIZE + z) as usize
     }

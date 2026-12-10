@@ -1146,21 +1146,17 @@ impl Model {
     }
 
     /// The raw decode from the unpacked metadata (the pre-task-5 `load`
-    /// body): the metadata slot is taken and restored so a provider request
-    /// is asked exactly once per unavailable id. `pub(super)` so the shared
-    /// store can decode on a miss without routing back through `load`.
+    /// body). The metadata stays in its slot while it decodes, under the
+    /// store lock as `load_raw_with_charge` does: another thread's
+    /// `request_download` must never see a decoding model as missing (a
+    /// concurrent scene build would then skip that loc). `pub(super)` so the
+    /// shared store can decode on a miss without routing back through `load`.
     pub(super) fn load_raw(id: i32) -> Option<Model> {
         let mut s = store().lock().unwrap();
-        let slot = s.meta.get_mut(id as usize)?;
-        let meta = slot.take()?;
-        if meta.src.is_none() {
-            *slot = Some(meta);
-            return None;
-        }
+        let meta = s.meta.get(id as usize)?.as_ref()?;
+        meta.src.as_ref()?;
+        let model = Self::decode(meta);
         s.loaded += 1;
-        drop(s);
-        let model = Self::decode(&meta);
-        store().lock().unwrap().meta[id as usize] = Some(meta);
         Some(model)
     }
 

@@ -9,7 +9,7 @@
 use super::server_prot::SERVER_PROT_SIZES;
 
 /// Protocol revision bound at client/session construction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum ClientRevision {
     /// Existing 274 bothost/client-play path (default).
     #[default]

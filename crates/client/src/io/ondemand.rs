@@ -10,7 +10,7 @@ use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, LazyLock, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -214,12 +214,13 @@ fn hubs() -> HubGuard {
     HUBS.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-pub struct OnDemand {
+/// The immutable versionlist tables every bot's `OnDemand` reads. Parsed once
+/// per distinct versionlist and shared process-wide ([`intern_tables`]).
+#[derive(PartialEq, Eq, Default)]
+struct OnDemandTables {
     /// `versions[archive][file]` from the versionlist jag (Java `versions`).
     versions: Vec<Vec<i32>>,
-    /// `crcs[archive][file]` (Java `crcs`); mirrored for the TS struct shape,
-    /// the worker owns the authoritative copy it validates against.
-    #[allow(dead_code)]
+    /// `crcs[archive][file]` (Java `crcs`).
     crcs: Vec<Vec<i32>>,
     /// `modelUse` — per-model priority flags.
     model_use: Vec<i32>,
@@ -232,6 +233,31 @@ pub struct OnDemand {
     anim_frame_index: Vec<i32>,
     /// `midiJingle` — per-midi jingle flag.
     midi_jingle: Vec<i32>,
+}
+
+static EMPTY_TABLES: LazyLock<Arc<OnDemandTables>> = LazyLock::new(Arc::default);
+
+/// Live tables of every `OnDemand` in the process, so identical versionlists
+/// (one per bot) share one allocation.
+static TABLES: Mutex<Vec<Weak<OnDemandTables>>> = Mutex::new(Vec::new());
+
+fn intern_tables(fresh: OnDemandTables) -> Arc<OnDemandTables> {
+    let mut live = TABLES.lock().unwrap_or_else(|p| p.into_inner());
+    live.retain(|weak| weak.strong_count() > 0);
+    for weak in live.iter() {
+        if let Some(shared) = weak.upgrade() {
+            if *shared == fresh {
+                return shared;
+            }
+        }
+    }
+    let shared = Arc::new(fresh);
+    live.push(Arc::downgrade(&shared));
+    shared
+}
+
+pub struct OnDemand {
+    tables: Arc<OnDemandTables>,
     /// False for `new_unconnected`: without a versionlist there is nothing to
     /// validate against, so `request` accepts any file (test constructor only).
     has_tables: bool,
@@ -333,15 +359,7 @@ impl OnDemand {
         let requests = LinkList2::new(&mut arena);
         let (_tx, rx) = mpsc::channel();
         OnDemand {
-            versions: Vec::new(),
-            crcs: Vec::new(),
-            model_use: Vec::new(),
-            map_index: Vec::new(),
-            map_land: Vec::new(),
-            map_loc: Vec::new(),
-            map_free: Vec::new(),
-            anim_frame_index: Vec::new(),
-            midi_jingle: Vec::new(),
+            tables: Arc::clone(&EMPTY_TABLES),
             has_tables: false,
             message: String::new(),
             fail_count: 0,
@@ -564,6 +582,17 @@ impl OnDemand {
         };
         let anim_frame_index = read_raw_table(versionlist, "anim_index", 2, |buf| buf.g2());
         let midi_jingle = read_raw_table(versionlist, "midi_index", 1, |buf| buf.g1());
+        let tables = intern_tables(OnDemandTables {
+            versions,
+            crcs,
+            model_use,
+            map_index,
+            map_land,
+            map_loc,
+            map_free,
+            anim_frame_index,
+            midi_jingle,
+        });
 
         let identity = bound.as_ref().map(|identity| HubIdentity {
             transport: identity.transport,
@@ -572,7 +601,7 @@ impl OnDemand {
             content_id: identity.content_id.to_string(),
             file_store_dir: identity.file_store_dir.map(str::to_string),
             persist_dir: identity.persist_dir.map(str::to_string),
-            tables_sha256: tables_sha256(&versions, &crcs),
+            tables_sha256: tables_sha256(&tables.versions, &tables.crcs),
             map_archive: identity.map_archive.clone(),
             cold_fill: identity.cold_fill_addrs.is_some(),
         });
@@ -592,8 +621,8 @@ impl OnDemand {
             host,
             port,
             store_hint,
-            &versions,
-            &crcs,
+            &tables.versions,
+            &tables.crcs,
             identity,
             revision,
             cold_fill_addrs,
@@ -602,15 +631,7 @@ impl OnDemand {
         let mut arena = Arena::new();
         let requests = LinkList2::new(&mut arena);
         Ok(Some(OnDemand {
-            versions,
-            crcs,
-            model_use,
-            map_index,
-            map_land,
-            map_loc,
-            map_free,
-            anim_frame_index,
-            midi_jingle,
+            tables,
             has_tables: true,
             message: String::new(),
             fail_count: 0,
@@ -709,7 +730,7 @@ impl OnDemand {
 
     /// `getFileCount(archive)`.
     pub fn get_file_count(&self, archive: i32) -> i32 {
-        self.versions[archive as usize].len() as i32
+        self.tables.versions[archive as usize].len() as i32
     }
 
     /// A `'static` handle for `Model.init`'s provider hook (`None` for
@@ -722,19 +743,19 @@ impl OnDemand {
 
     /// `getAnimFrameCount()`.
     pub fn get_anim_frame_count(&self) -> i32 {
-        self.anim_frame_index.len() as i32
+        self.tables.anim_frame_index.len() as i32
     }
 
     /// `getMapFile(x, z, type)`: the land (type 0) or location (type 1) file
     /// id for the square, or -1 when the map index has no entry.
     pub fn get_map_file(&self, x: i32, z: i32, ty: i32) -> i32 {
         let map = (x << 8) + z;
-        for i in 0..self.map_index.len() {
-            if self.map_index[i] == map {
+        for i in 0..self.tables.map_index.len() {
+            if self.tables.map_index[i] == map {
                 return if ty == 0 {
-                    self.map_land[i]
+                    self.tables.map_land[i]
                 } else {
-                    self.map_loc[i]
+                    self.tables.map_loc[i]
                 };
             }
         }
@@ -743,22 +764,22 @@ impl OnDemand {
 
     /// `prefetchMaps(members)`.
     pub fn prefetch_maps(&mut self, members: bool) {
-        for i in 0..self.map_index.len() {
-            if members || self.map_free[i] != 0 {
-                self.prefetch_priority(3, self.map_loc[i], 2);
-                self.prefetch_priority(3, self.map_land[i], 2);
+        for i in 0..self.tables.map_index.len() {
+            if members || self.tables.map_free[i] != 0 {
+                self.prefetch_priority(3, self.tables.map_loc[i], 2);
+                self.prefetch_priority(3, self.tables.map_land[i], 2);
             }
         }
     }
 
     /// `hasMapLocFile(file)`.
     pub fn has_map_loc_file(&self, file: i32) -> bool {
-        self.map_loc.contains(&file)
+        self.tables.map_loc.contains(&file)
     }
 
     /// `getModelUse(id)`.
     pub fn get_model_use(&self, id: i32) -> i32 {
-        self.model_use[id as usize] & 0xFF
+        self.tables.model_use[id as usize] & 0xFF
     }
 
     /// Java `Client.maininit` (5251-5277) `getModelUse` bits to a prefetch
@@ -791,7 +812,7 @@ impl OnDemand {
 
     /// `isMidiJingle(id)`.
     pub fn is_midi_jingle(&self, id: i32) -> bool {
-        self.midi_jingle.get(id as usize).copied() == Some(1)
+        self.tables.midi_jingle.get(id as usize).copied() == Some(1)
     }
 
     /// Java `Client.maininit` 5206-5210: urgent `request` of models whose
@@ -957,8 +978,12 @@ impl OnDemand {
         if archive < 0 || file < 0 {
             return None;
         }
-        let version = *self.versions.get(archive as usize)?.get(file as usize)?;
-        let crc = *self.crcs.get(archive as usize)?.get(file as usize)?;
+        let version = *self
+            .tables
+            .versions
+            .get(archive as usize)?
+            .get(file as usize)?;
+        let crc = *self.tables.crcs.get(archive as usize)?.get(file as usize)?;
         Some((version, crc))
     }
 
@@ -1008,10 +1033,10 @@ impl OnDemand {
 
     fn valid_file(&self, archive: i32, file: i32) -> bool {
         archive >= 0
-            && (archive as usize) < self.versions.len()
+            && (archive as usize) < self.tables.versions.len()
             && file >= 0
-            && (file as usize) < self.versions[archive as usize].len()
-            && self.versions[archive as usize][file as usize] != 0
+            && (file as usize) < self.tables.versions[archive as usize].len()
+            && self.tables.versions[archive as usize][file as usize] != 0
     }
 
     fn find_request_id(&mut self, archive: i32, file: i32) -> Option<usize> {
@@ -2431,9 +2456,12 @@ mod tests {
         c.ingame = true;
         c.scene_state = 2;
         let mut od = OnDemand::new_unconnected();
-        od.map_index = vec![12900];
-        od.map_land = vec![11];
-        od.map_loc = vec![12];
+        od.tables = Arc::new(super::OnDemandTables {
+            map_index: vec![12900],
+            map_land: vec![11],
+            map_loc: vec![12],
+            ..Default::default()
+        });
         c.on_demand = Some(od);
         let corpus: serde_json::Value = serde_json::from_str(include_str!(
             "../../tests/fixtures/revision_377/packets.json"
@@ -2466,6 +2494,78 @@ mod tests {
         assert_eq!(od.remaining(), 2); // Exactly one land and one location request.
         assert!(od.worker.is_none());
         assert!(od.tx.is_none());
+    }
+
+    /// Builds a versionlist jag holding the four version and crc tables the
+    /// constructor requires; `model_versions` varies the content.
+    fn versionlist(model_versions: &[u16]) -> crate::io::jagfile::JagFile {
+        use crate::io::jagfile::JagFile;
+        use bzip2::{write::BzEncoder, Compression};
+        use std::io::Write;
+
+        let g2 =
+            |values: &[u16]| -> Vec<u8> { values.iter().flat_map(|v| v.to_be_bytes()).collect() };
+        let g4 =
+            |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_be_bytes()).collect() };
+        let g3 = |value: usize| [(value >> 16) as u8, (value >> 8) as u8, value as u8];
+        let model_crcs: Vec<u32> = model_versions
+            .iter()
+            .map(|v| 0x1000_0000 + *v as u32)
+            .collect();
+        let members = [
+            ("model_version", g2(model_versions)),
+            ("anim_version", g2(&[1])),
+            ("midi_version", g2(&[1])),
+            ("map_version", g2(&[1])),
+            ("model_crc", g4(&model_crcs)),
+            ("anim_crc", g4(&[2])),
+            ("midi_crc", g4(&[3])),
+            ("map_crc", g4(&[4])),
+        ];
+        let mut inner = (members.len() as u16).to_be_bytes().to_vec();
+        for (name, data) in &members {
+            inner.extend_from_slice(&JagFile::gen_hash(name).to_be_bytes());
+            inner.extend_from_slice(&g3(data.len()));
+            inner.extend_from_slice(&g3(data.len()));
+        }
+        for (_, data) in &members {
+            inner.extend_from_slice(data);
+        }
+        let mut encoder = BzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&inner).unwrap();
+        let packed = encoder.finish().unwrap()[4..].to_vec();
+        assert_ne!(inner.len(), packed.len());
+        let mut archive = g3(inner.len()).to_vec();
+        archive.extend_from_slice(&g3(packed.len()));
+        archive.extend_from_slice(&packed);
+        JagFile::new(archive)
+    }
+
+    #[test]
+    fn identical_versionlists_share_one_tables_allocation() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let open = |model_versions: &[u16]| {
+            OnDemand::new(
+                &versionlist(model_versions),
+                "tables-share.invalid",
+                1,
+                env!("CARGO_MANIFEST_DIR"),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .expect("versionlist carries the required tables")
+        };
+        let mut a = open(&[7, 8, 9]);
+        let mut b = open(&[7, 8, 9]);
+        let mut c = open(&[7, 8, 10]);
+        assert!(Arc::ptr_eq(&a.tables, &b.tables));
+        assert!(!Arc::ptr_eq(&a.tables, &c.tables));
+        assert_eq!(a.get_file_count(0), 3);
+        assert_eq!(c.version_crc(0, 2), Some((10, 0x1000_000a)));
+        a.stop();
+        b.stop();
+        c.stop();
     }
 }
 
