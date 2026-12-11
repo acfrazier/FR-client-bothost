@@ -4442,6 +4442,7 @@ impl Renderer {
         }
 
         if client.scene_state == 2 && client.minusedlevel != client.minimap_level {
+            client.ensure_render_world();
             // Unheaded builds park overlay stamps and set `overlay_pending`.
             // Compose after materialize — this runs *before* `game_draw`'s
             // `prepare_scene`, and latching `minimap_level` here would freeze
@@ -4732,6 +4733,7 @@ impl Renderer {
             return FrameOutput::PixMap(self.draw_area.clone());
         }
         if client.ingame {
+            client.ensure_render_world();
             // Java `prepareGame` runs after login, before the first
             // `checkMinimap` compose (media/mapscene + scanline masks).
             // Doing it here — not inside `game_draw` after the compose —
@@ -4901,13 +4903,10 @@ fn visit_projectiles(
                 }
                 proj.move_by(delta);
             }
-            visit(
-                client
-                    .world
-                    .as_deref_mut()
-                    .expect(crate::render::RENDER_WORLD),
-                proj,
-            )?;
+            // A headless client has no `World`; its flight still advances.
+            if let Some(world) = client.world.as_deref_mut() {
+                visit(world, proj)?;
+            }
         }
         node = client.projectiles.next_node();
     }
@@ -4930,13 +4929,9 @@ fn visit_map_anims(
             if spot.anim_complete {
                 client.spotanims.unlink_last();
             } else {
-                visit(
-                    client
-                        .world
-                        .as_deref_mut()
-                        .expect(crate::render::RENDER_WORLD),
-                    spot,
-                )?;
+                if let Some(world) = client.world.as_deref_mut() {
+                    visit(world, spot)?;
+                }
             }
         }
         node = client.spotanims.next_node();

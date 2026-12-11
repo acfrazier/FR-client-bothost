@@ -17,8 +17,9 @@ use client::client::{Client, ClientConfig, ClientPlayer, ClientRevision};
 use client::config::{Cache, IfType, IfTypeMut};
 use client::core::region_cache::LocWord;
 use client::core::World;
-use client::dash3d::LocLayer;
+use client::dash3d::{ClientProj, LocLayer, MapSpotAnim};
 use client::io::{JagFile, Packet, ServerProt289};
+use client::render::Renderer;
 
 #[path = "common/isolation.rs"]
 mod isolation;
@@ -469,6 +470,74 @@ fn second_bot_in_a_region_shares_its_base_and_focus_flips_leak_nothing() {
     assert!(
         (second_bot as usize).saturating_sub(parked) <= 960 * 1024,
         "second headless bot net heap {second_bot} B (parked squares {parked} B)"
+    );
+}
+
+/// A headless bot ticks its projectiles and map spotanims every cycle without
+/// ever building a 3D `World`.
+#[test]
+fn headless_hosted_animations_advance_without_hydrating_the_world() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(content) = content() else {
+        return;
+    };
+    let mut c = client(content, LUMBRIDGE, true, false);
+    assert_eq!(c.scene_state, 2);
+    assert!(c.world().is_none() && !c.draw);
+
+    // A spotanim whose first frame outlasts one tick, so one cycle moves
+    // its clock without completing (and unlinking) it.
+    let spot = (0..content.cache.spots.len())
+        .find(|&id| {
+            content.cache.spot(id).seq.is_some_and(|seq| {
+                let seq = content.cache.seq(seq);
+                seq.num_frames > 1 && seq.get_delay(0) >= 2
+            })
+        })
+        .expect("snapshot has a multi-frame spotanim") as i32;
+    let (level, cycle) = (c.minusedlevel, c.loop_cycle);
+    let mut proj = ClientProj::new(0, level, 3328, 0, 3328, cycle, cycle + 30, 0, 0, 0, 0);
+    proj.mobile = true;
+    proj.velocity_x = 2.0;
+    proj.velocity_z = -3.0;
+    c.projectiles.push(proj);
+    c.spotanims
+        .push(MapSpotAnim::new(spot, level, 3392, 3392, 0, cycle, 0));
+
+    c.advance_hosted_animations(false);
+
+    let proj = c.projectiles.head().expect("projectile still in flight");
+    assert_eq!((proj.x, proj.z), (2.0, -3.0), "one tick of flight");
+    let anim = c.spotanims.head().expect("spotanim still playing");
+    assert_eq!(anim.anim_cycle, 1, "one tick of animation");
+    assert!(
+        c.world().is_none(),
+        "ticking effects must not build a World"
+    );
+}
+
+/// A bot that gains a head after its scene was built unheaded has no `World`
+/// when the first frame's minimap pass reads one.
+#[test]
+fn first_headed_frame_of_a_headless_scene_hydrates_before_the_minimap() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(content) = content() else {
+        return;
+    };
+    let mut c = client(content, LUMBRIDGE, true, false);
+    assert_eq!(c.scene_state, 2);
+    c.set_draw(false);
+    assert!(c.world().is_none());
+    assert_ne!(c.minimap_level, c.minusedlevel);
+
+    c.set_draw(true);
+    let mut renderer = Renderer::new(true);
+    renderer.mainredraw(&mut c);
+
+    assert!(c.world().is_some(), "the frame hydrated the World");
+    assert_eq!(
+        c.minimap_level, c.minusedlevel,
+        "the minimap composed for the current level"
     );
 }
 
